@@ -62,7 +62,7 @@ The package depends on:
 - scikit-learn (1.6 or later)
 - Numba
 - Matplotlib
-- seaborn
+- seaborn (0.12 or later)
 - NetworkX
 
 Python 3.9 or later is currently specified in `pyproject.toml`.

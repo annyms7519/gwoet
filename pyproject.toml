@@ -41,7 +41,7 @@ dependencies = [
     "pandas>=1.5",
     "scikit-learn>=1.6",
     "scipy",
-    "seaborn",
+    "seaborn>=0.12",
 ]
 
 [project.optional-dependencies]

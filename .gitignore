@@ -1,0 +1,25 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Numba cache
+*.nbc
+*.nbi
+
+# Package metadata
+*.egg-info/
+
+# pytest cache
+.pytest_cache/
+
+# Build files
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+
+# Jupyter Notebook
+.ipynb_checkpoints/
