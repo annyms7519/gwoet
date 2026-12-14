@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gwoet"
-version = "0.9.0"
-description = "Discrete Naive Bayes (DNB), Graphical WoE Transformer (GWoET), and logistic feature-selection tools"
+version = "0.9.1"
+description = "Discrete Naive Bayes (DNB), Graphical WoE Transformer (GWoET), and logistic-regression coefficient utilities"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -18,7 +18,7 @@ keywords = [
     "naive-bayes",
     "weight-of-evidence",
     "feature-engineering",
-    "feature-selection",
+    "interaction-detection",
     "logistic-regression",
     "interpretable-machine-learning",
 ]
@@ -36,9 +36,10 @@ classifiers = [
 dependencies = [
     "matplotlib",
     "networkx",
+    "numba",
     "numpy",
-    "pandas",
-    "scikit-learn",
+    "pandas>=1.5",
+    "scikit-learn>=1.6",
     "scipy",
     "seaborn",
 ]
@@ -48,11 +49,10 @@ dev = [
     "pytest>=7",
 ]
 
-# Add project URLs here after the public repository URL is finalized.
-# [project.urls]
-# Homepage = "https://github.com/annyms7519/gnbt"
-# Repository = "https://github.com/annyms7519/gnbt"
-# Issues = "https://github.com/annyms7519/gnbt/issues"
+[project.urls]
+Homepage = "https://github.com/annyms7519/gwoet"
+Repository = "https://github.com/annyms7519/gwoet.git"
+Issues = "https://github.com/annyms7519/gwoet/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -61,3 +61,6 @@ include = ["gwoet*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = [
+    "ignore::sklearn.exceptions.ConvergenceWarning",
+]

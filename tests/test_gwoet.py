@@ -14,13 +14,22 @@ import numpy as np
 import pandas as pd
 import pytest
 from sklearn.base import clone
+from sklearn.dummy import DummyClassifier
 from sklearn.exceptions import NotFittedError
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.utils import check_random_state
+from sklearn.utils.validation import check_is_fitted
+
 
 from gwoet import (
     GraphicalWoETransformer,
+    GraphicalWoETransformerCV,
     graphical_woe_transformer,
     transform_dataset,
 )
+
 
 # Access private helpers in the actual implementation module.
 g = import_module(graphical_woe_transformer.__module__)
@@ -752,9 +761,10 @@ def test_old_cosine_method_unchanged_and_main_effect_remains(monkeypatch):
     np.testing.assert_allclose(m_cls['pcor'].loc['a', ['b','c']].values, 0)
 
     est = g.GraphicalWoETransformer()
-    assert est.structure_method == 'within_class'
-    assert est.get_params()['structure_method'] == 'within_class'
-    est.set_params(structure_method='cosine')
+    assert est.structure_method == g.STRUCTURE_METHOD
+    assert est.get_params()['structure_method'] == g.STRUCTURE_METHOD
+    other = 'cosine' if g.STRUCTURE_METHOD == 'within_class' else 'within_class'
+    est.set_params(structure_method=other)
     est.fit(X, y)
     assert est.get_pcor().shape == (3, 3)
 
@@ -771,3 +781,497 @@ def test_all_class_constant_variables_can_remain_main_effects(monkeypatch):
     assert result['edges'] == {}
     assert result['nodes'] == ['a', 'b']
     np.testing.assert_allclose(result['pcor'], np.eye(2))
+
+
+def test_structure_method_default_is_valid():
+    assert g.STRUCTURE_METHOD in ("within_class", "cosine")
+    assert (
+        graphical_woe_transformer.__kwdefaults__["structure_method"]
+        == g.STRUCTURE_METHOD
+    )
+
+
+@pytest.mark.parametrize("value", ["bad", None, 1])
+def test_invalid_structure_method(value):
+    X = pd.DataFrame({"a": [0, 1, 0, 1]})
+    with pytest.raises((TypeError, ValueError)):
+        graphical_woe_transformer(X, [0, 1, 0, 1], structure_method=value)
+
+
+# ============================================================
+# Two-stage fit: _fit_structure() + _build_transformer()
+# ============================================================
+
+def _keep_all(X, y, nodes, edges, *args, **kwargs):
+    """IV filter that keeps every node and every candidate edge."""
+    return list(nodes) + list(edges)
+
+
+def test_structure_is_fitted_once_and_reused_for_all_ratios(
+    monkeypatch,
+    graph_wiring,
+):
+    X, y, expected, calls = graph_wiring
+    monkeypatch.setattr(g, "_filter_variables_with_woe", _keep_all)
+
+    structure = g._fit_structure(
+        X,
+        y,
+        np.ones(len(X)),
+        discretizer="bic",
+        cross_fitting=True,
+        n_splits=5,
+        shuffle=True,
+        structure_method=g.STRUCTURE_METHOD,
+        gamma=0.5,
+        ebic_threshold=False,
+        numeric=True,
+        random_state=13,
+    )
+    assert len(calls) == 1
+
+    counts = {
+        ratio: len(g._build_transformer(structure, ratio)["edges"])
+        for ratio in (0.0, 0.1, 0.2, 0.5)
+    }
+
+    # Building transformers for several ratios does not refit the graph.
+    assert len(calls) == 1
+    assert counts == {0.0: 45, 0.1: 41, 0.2: 36, 0.5: 23}
+
+
+@pytest.mark.parametrize("ratio", [0.0, 0.2, 0.5])
+def test_two_stage_fit_equals_single_call(monkeypatch, graph_wiring, ratio):
+    X, y, _, _ = graph_wiring
+    monkeypatch.setattr(g, "_filter_variables_with_woe", _keep_all)
+
+    kwargs = dict(
+        discretizer="bic",
+        cross_fitting=True,
+        n_splits=5,
+        shuffle=True,
+        structure_method=g.STRUCTURE_METHOD,
+        gamma=0.5,
+        ebic_threshold=False,
+        numeric=True,
+        random_state=13,
+    )
+    single = graphical_woe_transformer(X, y, pruning_ratio=ratio, **kwargs)
+    two_stage = g._build_transformer(
+        g._fit_structure(X, y, np.ones(len(X)), **kwargs),
+        ratio,
+    )
+
+    assert single["nodes"] == two_stage["nodes"]
+    assert single["edges"] == two_stage["edges"]
+    np.testing.assert_array_equal(single["pcor"], two_stage["pcor"])
+
+
+def test_build_transformer_returns_fallback_unchanged():
+    fallback = {"disc": {}, "pcor": pd.DataFrame(), "numeric": True,
+                "nodes": ["a"], "edges": {}}
+    assert g._build_transformer({"fallback": fallback}, 0.5) is fallback
+
+
+@pytest.mark.parametrize("value", [-0.1, 1.0, True, np.nan, "0.2"])
+def test_build_transformer_rejects_invalid_ratio(monkeypatch, graph_wiring, value):
+    X, y, _, _ = graph_wiring
+    monkeypatch.setattr(g, "_filter_variables_with_woe", _keep_all)
+    structure = g._fit_structure(
+        X, y, np.ones(len(X)),
+        discretizer="bic", cross_fitting=False, n_splits=5, shuffle=True,
+        structure_method=g.STRUCTURE_METHOD, gamma=0.5, ebic_threshold=False,
+        numeric=True, random_state=13,
+    )
+    with pytest.raises((TypeError, ValueError)):
+        g._build_transformer(structure, value)
+
+
+# ============================================================
+# GraphicalWoETransformerCV: parameters and validation
+# ============================================================
+
+CV_PARAMS = {
+    "estimator", "pruning_ratios", "cv", "scoring", "selection", "tolerance",
+    "discretizer", "cross_fitting", "n_splits", "shuffle", "structure_method",
+    "gamma", "ebic_threshold", "numeric", "random_state", "verbose",
+}
+
+
+def test_cv_params_and_clone():
+    est = GraphicalWoETransformerCV(
+        estimator=DummyClassifier(),
+        pruning_ratios=(0.0, 0.3),
+        cv=3,
+        selection="best",
+        tolerance=0.01,
+        gamma=1.0,
+        random_state=7,
+    )
+    params = est.get_params(deep=False)
+
+    assert set(params) == CV_PARAMS
+    assert "pruning_ratio" not in params
+
+    cloned = clone(est)
+    for name in CV_PARAMS - {"estimator"}:
+        assert cloned.get_params(deep=False)[name] == params[name]
+    assert cloned.estimator is not est.estimator
+
+
+def test_cv_defaults():
+    est = GraphicalWoETransformerCV()
+
+    assert est.selection == g.SELECTION == "paired"
+    assert est.tolerance is None
+    assert est.structure_method == g.STRUCTURE_METHOD
+    assert est.gamma == g.GAMMA
+    assert est.ebic_threshold is g.EBIC_THRESHOLD
+
+    # A tuple, not a generator: the default must survive repeated fits.
+    assert isinstance(g.PRUNING_RATIOS, tuple)
+    assert est.pruning_ratios is g.PRUNING_RATIOS
+    assert 0.0 in g.PRUNING_RATIOS
+    assert all(0.0 <= r < 1.0 for r in g.PRUNING_RATIOS)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"estimator": None},
+        {"selection": "1se"},
+        {"selection": "bad"},
+        {"structure_method": "bad"},
+        {"tolerance": -0.01},
+        {"tolerance": True},
+        {"pruning_ratios": (0.0, 1.0)},
+        {"pruning_ratios": (0.0, -0.1)},
+    ],
+)
+def test_cv_invalid_arguments(kwargs):
+    params = {"estimator": DummyClassifier(), "cv": 2}
+    params.update(kwargs)
+    X = pd.DataFrame({"a": [0, 1] * 10})
+    with pytest.raises((TypeError, ValueError)):
+        GraphicalWoETransformerCV(**params).fit(X, [0, 1] * 10)
+
+
+def test_cv_requires_dataframe():
+    with pytest.raises(TypeError):
+        GraphicalWoETransformerCV(estimator=DummyClassifier(), cv=2).fit(
+            np.zeros((20, 2)), [0, 1] * 10
+        )
+
+
+def test_cv_not_fitted():
+    est = GraphicalWoETransformerCV(estimator=DummyClassifier())
+    with pytest.raises(NotFittedError):
+        est.transform(pd.DataFrame({"a": [1]}))
+    assert not hasattr(est, "best_pruning_ratio_")
+    assert not hasattr(est, "cv_results_")
+
+
+# ============================================================
+# GraphicalWoETransformerCV: selection rules
+#
+# The graph is mocked (45 edges for every fold), the IV filter keeps
+# everything, and the scorer returns designed fold scores. The number of
+# output columns identifies the ratio: 10 nodes + number of edges.
+# ============================================================
+
+N_NODES = 10
+EDGES = {0.0: 45, 0.1: 41, 0.2: 36, 0.5: 23}
+BASE = [0.80, 0.72, 0.88, 0.75, 0.83]
+
+
+def _patch_scorer(monkeypatch, fold_scores):
+    """fold_scores: {ratio: [score per inner fold]}."""
+    by_edges = {EDGES[r]: list(v) for r, v in fold_scores.items()}
+    seen = {}
+
+    def fake_get_scorer(name):
+        def scorer(estimator, Z, y):
+            n_edges = Z.shape[1] - N_NODES
+            k = seen.get(n_edges, 0)
+            seen[n_edges] = k + 1
+            return by_edges[n_edges][k]
+        return scorer
+
+    monkeypatch.setattr(g, "get_scorer", fake_get_scorer)
+
+
+@pytest.fixture
+def cv_wiring(monkeypatch, graph_wiring):
+    X, y, _, calls = graph_wiring
+    monkeypatch.setattr(g, "_filter_variables_with_woe", _keep_all)
+    return X, y, calls
+
+
+def _fit_cv(X, y, **kwargs):
+    params = dict(
+        estimator=DummyClassifier(),
+        pruning_ratios=(0.0, 0.1, 0.2, 0.5),
+        cv=5,
+        random_state=13,
+    )
+    params.update(kwargs)
+    return GraphicalWoETransformerCV(**params).fit(X, y)
+
+
+# 0.1: identical to 0.0
+# 0.2: small but consistent loss (mean -0.004, SE 0.00245)
+# 0.5: larger loss (mean -0.020, SE 0.00316)
+SCORES = {
+    0.0: BASE,
+    0.1: BASE,
+    0.2: [b + d for b, d in zip(BASE, [-0.01, 0.0, -0.01, 0.0, 0.0])],
+    0.5: [b + d for b, d in zip(BASE, [-0.02, -0.02, -0.01, -0.02, -0.03])],
+}
+
+
+@pytest.mark.parametrize(
+    "tolerance,expected",
+    [
+        (None, 0.1),   # paired one-SE rule: 0.2 and 0.5 are out
+        (0.005, 0.2),  # fixed tolerance admits 0.2 only
+        (0.03, 0.5),   # wide tolerance admits every ratio
+    ],
+)
+def test_cv_paired_selection(monkeypatch, cv_wiring, tolerance, expected):
+    X, y, _ = cv_wiring
+    _patch_scorer(monkeypatch, SCORES)
+
+    est = _fit_cv(X, y, selection="paired", tolerance=tolerance)
+
+    assert est.best_pruning_ratio_ == pytest.approx(expected)
+    assert isinstance(est.best_pruning_ratio_, float)
+    # Refit on all data uses the selected ratio.
+    assert len(est.get_transformer()["edges"]) == EDGES[expected]
+
+
+def test_cv_paired_statistics(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    _patch_scorer(monkeypatch, SCORES)
+
+    res = _fit_cv(X, y, selection="paired").cv_results_.set_index("pruning_ratio")
+
+    assert res.loc[0.0, "mean_diff"] == pytest.approx(0.0)
+    assert res.loc[0.0, "se_diff"] == pytest.approx(0.0)
+    assert res.loc[0.2, "mean_diff"] == pytest.approx(-0.004)
+    assert res.loc[0.2, "se_diff"] == pytest.approx(
+        np.std([-0.01, 0, -0.01, 0, 0], ddof=1) / np.sqrt(5)
+    )
+    assert res.loc[0.0, "mean_score"] == pytest.approx(np.mean(BASE))
+    assert res.loc[0.0, "se_score"] == pytest.approx(
+        np.std(BASE, ddof=1) / np.sqrt(5)
+    )
+    np.testing.assert_allclose(res["tolerance"], res["se_diff"])
+    assert list(res["within_tolerance"]) == [True, True, False, False]
+    assert list(res["mean_n_interactions"]) == [45, 41, 36, 23]
+    for k in range(5):
+        assert res.loc[0.0, f"split{k}_score"] == pytest.approx(BASE[k])
+
+
+def test_cv_paired_does_not_assume_monotonic_scores(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    scores = dict(SCORES)
+    # 0.5 recovers: noisy, zero mean loss -> within the paired SE.
+    scores[0.5] = [b + d for b, d in zip(BASE, [0.01, -0.01, 0.01, -0.01, 0.0])]
+    _patch_scorer(monkeypatch, scores)
+
+    est = _fit_cv(X, y, selection="paired")
+
+    assert est.best_pruning_ratio_ == pytest.approx(0.5)
+    flags = est.cv_results_.set_index("pruning_ratio")["within_tolerance"]
+    assert not flags.loc[0.2]
+    assert flags.loc[0.5]
+
+
+def test_cv_best_selection_and_ties(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    _patch_scorer(monkeypatch, SCORES)
+
+    est = _fit_cv(X, y, selection="best")
+
+    # 0.0 and 0.1 tie for the highest mean; the larger (sparser) ratio wins.
+    assert est.best_pruning_ratio_ == pytest.approx(0.1)
+    assert "within_tolerance" not in est.cv_results_
+    assert "tolerance" not in est.cv_results_
+
+
+def test_cv_best_selects_highest_mean(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    scores = dict(SCORES)
+    scores[0.2] = [b + 0.01 for b in BASE]
+    _patch_scorer(monkeypatch, scores)
+
+    assert _fit_cv(X, y, selection="best").best_pruning_ratio_ == pytest.approx(0.2)
+
+
+def test_cv_zero_ratio_is_added(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    _patch_scorer(monkeypatch, SCORES)
+
+    est = _fit_cv(X, y, pruning_ratios=(0.5, 0.2, 0.2))
+
+    # Sorted, de-duplicated, and 0.0 added as the paired reference.
+    assert list(est.cv_results_["pruning_ratio"]) == [0.0, 0.2, 0.5]
+
+
+def test_cv_fits_graph_once_per_fold(monkeypatch, cv_wiring):
+    X, y, calls = cv_wiring
+    _patch_scorer(monkeypatch, SCORES)
+
+    _fit_cv(X, y, cv=5)
+
+    # 5 inner folds + 1 refit, independent of the number of ratios.
+    assert len(calls) == 6
+
+
+def test_cv_accepts_splitter_and_records_folds(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    _patch_scorer(monkeypatch, SCORES)
+
+    est = _fit_cv(X, y, cv=StratifiedKFold(5, shuffle=True, random_state=1))
+    split_cols = [c for c in est.cv_results_ if c.startswith("split")]
+
+    assert split_cols == [f"split{k}_score" for k in range(5)]
+
+
+def test_cv_does_not_fit_passed_estimator(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    _patch_scorer(monkeypatch, SCORES)
+    estimator = DummyClassifier()
+
+    _fit_cv(X, y, estimator=estimator)
+
+    with pytest.raises(NotFittedError):
+        check_is_fitted(estimator)
+
+
+def test_cv_with_fallback_structure(monkeypatch):
+    X = pd.DataFrame({"a": [0, 1] * 10, "b": [1, 0] * 10})
+    y = [0, 1] * 10
+
+    def zero_woe(X, y, weight, **kwargs):
+        return {
+            "woe_table": pd.DataFrame(0.0, index=X.index, columns=X.columns),
+            "y_bool": pd.Series(np.asarray(y) == 1, index=X.index),
+        }
+
+    monkeypatch.setattr(g, "_calculate_training_woe", zero_woe)
+
+    est = GraphicalWoETransformerCV(
+        estimator=DummyClassifier(), pruning_ratios=(0.0, 0.5), cv=2,
+        random_state=0,
+    ).fit(X, y)
+
+    assert est.get_transformer()["edges"] == {}
+    assert list(est.transform(X)) == ["a", "b"]
+
+
+# ============================================================
+# GraphicalWoETransformerCV: end-to-end (real WoE and Graphical Lasso)
+# ============================================================
+
+@pytest.fixture
+def numeric_data():
+    rng = np.random.RandomState(3)
+    latent = rng.normal(size=(300, 2))
+    X = pd.DataFrame(
+        np.c_[
+            latent[:, [0]] + 0.5 * rng.normal(size=(300, 3)),
+            latent[:, [1]] + 0.5 * rng.normal(size=(300, 3)),
+        ],
+        columns=[f"x{i}" for i in range(6)],
+    )
+    z = X.x0 + X.x3 + 1.5 * X.x0 * X.x3 + rng.normal(size=300)
+    y = (z > 0).astype(int)
+    return X, y
+
+
+def _logit():
+    # random_state is required: liblinear shuffles the data, so without a
+    # seed the inner-CV scores (and thus the selection) are not reproducible.
+    return LogisticRegression(penalty="l1", solver="liblinear", C=1.0,
+                              random_state=0)
+
+
+@pytest.mark.parametrize("selection", ["paired", "best"])
+def test_cv_end_to_end(numeric_data, selection):
+    X, y = numeric_data
+    est = GraphicalWoETransformerCV(
+        estimator=_logit(), pruning_ratios=(0.0, 0.3, 0.6), cv=3,
+        selection=selection, random_state=0,
+    ).fit(X, y)
+
+    assert est.best_pruning_ratio_ in (0.0, 0.3, 0.6)
+    assert list(est.cv_results_["pruning_ratio"]) == [0.0, 0.3, 0.6]
+    assert est.cv_results_["mean_score"].between(0.0, 1.0).all()
+    out = est.transform(X)
+    assert out.index.equals(X.index)
+    assert list(out) == list(est.get_feature_names_out())
+
+
+def test_cv_refit_matches_fixed_transformer(numeric_data):
+    """The refit equals GraphicalWoETransformer with the selected ratio and
+    the derived seed (used to reuse selected ratios with other models)."""
+    X, y = numeric_data
+    rs = 42
+    est = GraphicalWoETransformerCV(
+        estimator=_logit(), pruning_ratios=(0.0, 0.3, 0.6), cv=3,
+        random_state=rs,
+    ).fit(X, y)
+
+    seed = int(check_random_state(rs).randint(np.iinfo(np.int32).max))
+    fixed = GraphicalWoETransformer(
+        structure_method=est.structure_method,
+        gamma=est.gamma,
+        ebic_threshold=est.ebic_threshold,
+        pruning_ratio=est.best_pruning_ratio_,
+        random_state=seed,
+    ).fit(X, y)
+
+    assert est.get_transformer()["nodes"] == fixed.get_transformer()["nodes"]
+    assert est.get_transformer()["edges"] == fixed.get_transformer()["edges"]
+    np.testing.assert_array_equal(est.get_pcor(), fixed.get_pcor())
+
+
+def test_cv_is_reproducible(numeric_data):
+    X, y = numeric_data
+    kwargs = dict(estimator=_logit(), pruning_ratios=(0.0, 0.3, 0.6), cv=3,
+                  random_state=5)
+    a = GraphicalWoETransformerCV(**kwargs).fit(X, y)
+    b = GraphicalWoETransformerCV(**kwargs).fit(X, y)
+
+    assert a.best_pruning_ratio_ == b.best_pruning_ratio_
+    pd.testing.assert_frame_equal(a.cv_results_, b.cv_results_)
+    assert a.get_transformer()["edges"] == b.get_transformer()["edges"]
+
+
+def test_cv_default_ratios_survive_repeated_fits(numeric_data):
+    X, y = numeric_data
+    est = GraphicalWoETransformerCV(estimator=_logit(), cv=2, random_state=0)
+
+    first = list(est.fit(X, y).cv_results_["pruning_ratio"])
+    second = list(est.fit(X, y).cv_results_["pruning_ratio"])
+
+    assert first == second == sorted(set(g.PRUNING_RATIOS) | {0.0})
+
+
+def test_cv_in_pipeline_with_nested_cv(numeric_data):
+    X, y = numeric_data
+    model = Pipeline([
+        ("gwoet", GraphicalWoETransformerCV(
+            estimator=_logit(), pruning_ratios=(0.0, 0.5), cv=3, random_state=0,
+        )),
+        ("clf", _logit()),
+    ])
+
+    scores = cross_val_score(
+        model, X, y, cv=StratifiedKFold(3, shuffle=True, random_state=0),
+        scoring="roc_auc",
+    )
+
+    assert len(scores) == 3
+    assert np.all((scores >= 0.0) & (scores <= 1.0))

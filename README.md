@@ -9,8 +9,9 @@ representations using Graphical Lasso and EBIC, with optional edge thresholding
 and percentage pruning. The transformed dataset can then be supplied to DNB,
 logistic regression, or other downstream classifiers.
 
-Predictive feature selection based on L1-penalized logistic regression is kept
-separate from GWoET structural learning in `selection.py`.
+`GraphicalWoETransformerCV` selects the pruning ratio by inner
+cross-validation with the downstream model. Utilities for extracting and
+plotting logistic-regression coefficients are provided in `coefficients.py`.
 
 > **Status:** Research software under active development. The public API may
 > change before version 1.0.0.
@@ -22,15 +23,16 @@ gwoet/
 ├── pyproject.toml
 ├── README.md
 ├── LICENSE
-├── gwoet/
-│   ├── __init__.py
-│   ├── dnb.py
-│   ├── gwoet.py
-│   └── selection.py
+├── src/
+│   └── gwoet/
+│       ├── __init__.py
+│       ├── dnb.py
+│       ├── gwoet.py
+│       └── coefficients.py
 ├── tests/
 │   ├── test_dnb.py
 │   ├── test_gwoet.py
-│   └── test_selection.py
+│   └── test_coefficients.py
 └── examples/
 ```
 
@@ -39,7 +41,7 @@ gwoet/
 During development, clone the repository and install it in editable mode:
 
 ```bash
-git clone https://github.com/<username>/gwoet.git
+git clone https://github.com/annyms7519/gwoet.git
 cd gwoet
 pip install -e .
 ```
@@ -47,19 +49,18 @@ pip install -e .
 It can also be installed directly from GitHub:
 
 ```bash
-pip install git+https://github.com/<username>/gwoet.git
+pip install git+https://github.com/annyms7519/gwoet.git
 ```
-
-Replace `<username>` with the GitHub account containing the repository.
 
 ## Requirements
 
 The package depends on:
 
 - NumPy
-- pandas
+- pandas (1.5 or later)
 - SciPy
-- scikit-learn
+- scikit-learn (1.6 or later)
+- Numba
 - Matplotlib
 - seaborn
 - NetworkX
@@ -97,7 +98,7 @@ GWoET can be used through the scikit-learn-compatible transformer:
 from gwoet import GraphicalWoETransformer
 
 tfm = GraphicalWoETransformer(
-    gamma=1.0,
+    gamma=0.5,
     ebic_threshold=False,
     pruning_ratio=0.0,
     random_state=13,
@@ -109,7 +110,12 @@ X_train_new = tfm.transform(X_train)
 X_test_new = tfm.transform(X_test)
 ```
 
-The transformed features can then be supplied to a downstream classifier.
+`transform` returns the retained original variables followed by the selected
+interaction terms (not WoE values). An interaction of two numerical variables
+is their product when `numeric=True`; any other interaction is a categorical
+column whose values are `"level1*level2"`. Place an appropriate preprocessing
+step, such as a `ColumnTransformer` with one-hot encoding, between GWoET and a
+downstream model that requires numerical input.
 
 The functional API is also available:
 
@@ -119,7 +125,7 @@ from gwoet import graphical_woe_transformer, transform_dataset
 gwt = graphical_woe_transformer(
     X_train,
     y_train,
-    gamma=1.0,
+    gamma=0.5,
     ebic_threshold=True,
     pruning_ratio=0.2,
     random_state=13,
@@ -135,7 +141,7 @@ The current GWoET implementation uses the following sequence:
 
 1. Discretize variables when required.
 2. Calculate training WoE values, optionally using cross-fitting.
-3. Construct a similarity matrix from WoE vectors.
+3. Construct a similarity matrix from WoE vectors (see `structure_method`).
 4. Estimate a sparse precision matrix using Graphical Lasso.
 5. Select the Graphical Lasso regularization strength using EBIC.
 6. Optionally apply `ebic_threshold` to weak precision-matrix entries during
@@ -146,15 +152,30 @@ The current GWoET implementation uses the following sequence:
 9. Construct interaction variables from the retained edges.
 10. Apply IV-based feature pruning.
 
-L1 logistic feature selection is intentionally **not** part of this structural
-learning procedure. It is provided separately in `selection.py`.
+Steps 1-7 do not depend on `pruning_ratio`. `GraphicalWoETransformerCV`
+therefore estimates the graph once per fold and reuses it for every candidate
+pruning ratio.
 
 ### Main GWoET parameters
 
+#### `structure_method`
+
+`structure_method` determines the similarity matrix used in step 3.
+
+- `"within_class"` (default): correlation of WoE values after removing the
+  class-specific means, that is, the dependence among explanatory variables
+  given the target.
+- `"cosine"`: cosine similarity between WoE vectors (the original GWoET
+  method). The effect of the target is not removed.
+
+```python
+tfm = GraphicalWoETransformer(structure_method="cosine")
+```
+
 #### `gamma`
 
-`gamma` is the high-dimensional penalty parameter in EBIC. Larger values
-generally favor sparser Graphical Lasso solutions.
+`gamma` is the high-dimensional penalty parameter in EBIC (default `0.5`).
+Larger values generally favor sparser Graphical Lasso solutions.
 
 ```python
 tfm = GraphicalWoETransformer(gamma=1.0)
@@ -204,6 +225,93 @@ tfm = GraphicalWoETransformer(
 )
 ```
 
+### Selecting `pruning_ratio` by cross-validation
+
+`GraphicalWoETransformerCV` selects `pruning_ratio` by inner cross-validation.
+In each inner fold, the graph is estimated once on the inner-training data,
+and a transformer is built for every candidate ratio. Each candidate is scored
+by fitting a clone of `estimator`, the downstream model, on the transformed
+data. After selection, the transformer is refitted on all training data with
+the selected ratio.
+
+Pass the same downstream model as `estimator` and as the final step of the
+`Pipeline`. When the `Pipeline` is evaluated with an outer cross-validation,
+the outer test folds are never used to select `pruning_ratio` (nested CV).
+
+```python
+from sklearn.compose import ColumnTransformer
+from sklearn.compose import make_column_selector as selector
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+from gwoet import GraphicalWoETransformerCV
+
+
+def make_downstream():
+    prep = ColumnTransformer([
+        ("num", Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+        ]), selector(dtype_exclude=["object", "category"])),
+        ("cat", Pipeline([
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("encoder", OneHotEncoder(handle_unknown="ignore",
+                                      sparse_output=False)),
+        ]), selector(dtype_include=["object", "category"])),
+    ])
+    return Pipeline([
+        ("preprocessor", prep),
+        ("classifier", LogisticRegression(
+            penalty="l1", solver="liblinear", C=1.0, random_state=13,
+        )),
+    ])
+
+
+model = Pipeline([
+    ("gwoet", GraphicalWoETransformerCV(
+        estimator=make_downstream(),  # same model as the downstream step
+        selection="paired",
+        random_state=13,
+    )),
+    ("downstream", make_downstream()),
+])
+
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=13)
+scores = cross_val_score(model, X, y, cv=cv, scoring="roc_auc")
+```
+
+The candidate ratios are given by `pruning_ratios`
+(default `0.0, 0.1, ..., 0.9`); `0.0` is always included. Two selection rules
+are available:
+
+- `selection="paired"` (default): for each candidate, the fold-wise score
+  difference from `pruning_ratio=0.0` is computed on the same inner folds. The
+  largest (sparsest) ratio whose mean difference is at least `-tolerance` is
+  selected. With `tolerance=None`, the standard error of the paired
+  differences of each ratio is used, that is, a pruning ratio is accepted
+  unless its score loss exceeds its standard error. This rule does not assume
+  that the score decreases monotonically.
+- `selection="best"`: the ratio with the highest mean score is selected
+  (ties: the larger ratio).
+
+After fitting, the selection can be inspected:
+
+```python
+tfm_cv = GraphicalWoETransformerCV(estimator=make_downstream(), random_state=13)
+tfm_cv.fit(X_train, y_train)
+
+tfm_cv.best_pruning_ratio_  # selected ratio
+tfm_cv.cv_results_          # per-ratio mean/SE score, paired differences,
+                            # number of interaction terms and fold scores
+```
+
+The fitted `GraphicalWoETransformerCV` provides the same methods as
+`GraphicalWoETransformer`, such as `transform`, `get_transformer`, `get_pcor`
+and `draw`.
+
 ### Inspecting the fitted structure
 
 The fitted transformer can be inspected directly:
@@ -246,115 +354,33 @@ G = gen_graph_data(gwt)
 G, args = draw_graphical_model(gwt)
 ```
 
-## Predictive feature selection
+## Logistic-regression coefficient utilities
 
-Predictive feature selection and logistic-regression coefficient diagnostics
-are implemented separately in `selection.py`. This separation keeps the GWoET
-graph structure distinct from downstream predictive feature selection.
+`coefficients.py` provides utilities for organizing and plotting the
+coefficients of a fitted logistic-regression model:
 
-### L1 logistic feature selection
+- `make_logistic_coefficient_dict`: groups coefficients by original variable,
+  assuming a `ColumnTransformer` with a numerical step `"num"` and a
+  categorical step `"cat"` whose encoder step is named `"encoder"`.
+- `plot_logistic_coefficients`: plots the grouped coefficients, one plot for
+  numerical variables and one plot per categorical variable.
+- `plot_logistic_feature_coefficients`: plots coefficients by transformed
+  feature, ordered by absolute value.
 
-`select_variables_l1_logistic` accepts the original feature matrix `X` and the
-binary target `y`. It internally discretizes the input features, calculates
-Weight-of-Evidence (WoE) representations, and applies L1-penalized logistic
-regression. Candidate values of `C` are compared by BIC, calculated from the
-unpenalized log-likelihood of each fitted model.
-
-Cross-fitted WoE values are used by default during feature selection.
-
-```python
-from gwoet import select_variables_l1_logistic
-
-result = select_variables_l1_logistic(
-    X_train,
-    y_train,
-    Cs=20,
-    random_state=13,
-)
-```
-
-The returned dictionary contains:
-
-```text
-model               fitted LogisticRegression model on WoE features
-coef                coefficients for all WoE features
-selected_variables  original variable names selected by nonzero coefficients
-selected_coef       nonzero coefficients
-best_C              C selected by BIC
-best_bic             minimum BIC
-bic_path             results for all candidate C values
-n_iter               solver iteration count
-```
-
-This selection result should be interpreted as **predictive feature selection**,
-not as an estimate of the GWoET dependency structure.
-
-### Scikit-learn-compatible L1 feature selector
-
-`L1LogisticSelector` provides the same WoE + L1/BIC selection logic as a
-scikit-learn-compatible transformer. During `fit`, it estimates the selected
-variables from the training data. During `transform`, it returns the selected
-columns from the **original input `X`**, not the WoE values.
-
-This makes it suitable as a filtering step in a `Pipeline` and ensures that,
-when used with cross-validation, feature selection is re-estimated separately
-inside each training fold.
+These functions are diagnostics for downstream logistic models and are not
+used to determine the GWoET graph.
 
 ```python
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import cross_val_score
-from sklearn.pipeline import Pipeline
+from gwoet import make_logistic_coefficient_dict, plot_logistic_coefficients
 
-from gwoet import L1LogisticSelector
+# downstream: a fitted Pipeline such as make_downstream() above,
+# X_new: the GWoET output used to fit it
+classifier = downstream.named_steps["classifier"]
+prep = downstream.named_steps["preprocessor"]
 
-pipeline = Pipeline([
-    (
-        "selection",
-        L1LogisticSelector(
-            Cs=20,
-            random_state=13,
-        ),
-    ),
-    (
-        "model",
-        LogisticRegression(max_iter=1000),
-    ),
-])
-
-scores = cross_val_score(
-    pipeline,
-    X,
-    y,
-    cv=5,
-)
+coef = make_logistic_coefficient_dict(classifier, prep, X_new)
+plot_logistic_coefficients(coef)
 ```
-
-If the selected original features contain categorical variables, place an
-appropriate downstream preprocessing step, such as a `ColumnTransformer`,
-between `L1LogisticSelector` and the prediction model.
-
-After fitting, the selector also provides standard feature-selection helpers:
-
-```python
-selector = L1LogisticSelector(Cs=20, random_state=13)
-selector.fit(X_train, y_train)
-
-selected = selector.get_feature_names_out()
-support = selector.get_support()
-X_train_selected = selector.transform(X_train)
-```
-
-### Logistic coefficient visualization
-
-The package also provides utilities for organizing and plotting fitted logistic
-regression coefficients:
-
-- `make_logistic_coefficient_dict`
-- `plot_logistic_coefficients`
-- `plot_logistic_feature_coefficients`
-
-These functions are diagnostics for downstream logistic models and are not used
-to determine the GWoET graph.
 
 ## Main API
 
@@ -376,16 +402,15 @@ to determine the GWoET graph.
 ### Graphical WoE Transformer
 
 - `GraphicalWoETransformer`
+- `GraphicalWoETransformerCV`
 - `graphical_woe_transformer`
 - `is_graphical_woe_transformer`
 - `transform_dataset`
 - `gen_graph_data`
 - `draw_graphical_model`
 
-### Logistic feature selection and diagnostics
+### Logistic-regression coefficients
 
-- `select_variables_l1_logistic`
-- `L1LogisticSelector`
 - `make_logistic_coefficient_dict`
 - `plot_logistic_coefficients`
 - `plot_logistic_feature_coefficients`
@@ -401,9 +426,10 @@ python -m pytest -q
 The tests are separated according to module responsibility:
 
 ```text
-test_dnb.py        DNB and shared WoE/discretization functionality
-test_gwoet.py      GWoET structure estimation and transformation
-test_selection.py  L1 selection, Pipeline/CV integration, and coefficient diagnostics
+test_dnb.py           DNB and shared WoE/discretization functionality
+test_gwoet.py         GWoET structure estimation, transformation and
+                      cross-validated selection of pruning_ratio
+test_coefficients.py  Logistic-regression coefficient utilities
 ```
 
 ## Reproducibility
@@ -414,6 +440,10 @@ with Git tags or releases.
 
 Because GWoET can use cross-fitting and downstream procedures may involve
 randomness, set `random_state` explicitly when reproducibility is required.
+With `GraphicalWoETransformerCV`, also set `random_state` on `estimator`
+(for example, `LogisticRegression(solver="liblinear", random_state=...)`);
+otherwise the inner-CV scores, and therefore the selected `pruning_ratio`,
+may vary between runs.
 
 ## Citation
 

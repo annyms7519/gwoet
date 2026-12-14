@@ -12,8 +12,8 @@ gwoet/
 │   └── Functions and classes for Discrete Naive Bayes (DNB)
 ├── gwoet.py
 │   └── Functions and classes for Graphical WoE Transformer (GWoET)
-└── selection.py
-     └── Functions for logistic feature selection and diagnostics
+└── coefficients.py
+     └── Functions for extracting and plotting logistic regression coefficients
 """
 
 from .dnb import (
@@ -39,9 +39,7 @@ from .gwoet import (
     is_graphical_woe_transformer,
     transform_dataset,
 )
-from .selection import (
-    L1LogisticSelector,
-    select_variables_l1_logistic,
+from .coefficients import (
     make_logistic_coefficient_dict,
     plot_logistic_coefficients,
     plot_logistic_feature_coefficients,
@@ -75,9 +73,7 @@ __all__ = [
     "gen_graph_data",
     "draw_graphical_model",
 
-    # Logistic Feature Selection and Diagnostics
-    "L1LogisticSelector",
-    "select_variables_l1_logistic",
+    # Logistic Regression Coefficients
     "make_logistic_coefficient_dict",
     "plot_logistic_coefficients",
     "plot_logistic_feature_coefficients",

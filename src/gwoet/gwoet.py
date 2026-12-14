@@ -85,10 +85,10 @@ tfm_cv.best_pruning_ratio_
 tfm_cv.cv_results_
 
 
-Author: Toshiki Mori
+Author: annyms7519
 Created: 2024-07-05
-Last modified: 2026-11-19
-Version: 0.9.0.5
+Last modified: 2026-12-13
+Version: 0.9.0.6
 License: MIT
 """
 import matplotlib.pyplot as plt
@@ -102,7 +102,6 @@ from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.model_selection import StratifiedKFold
 from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted
-
 
 # Package import; a standalone copy can use a sibling dnb.py.
 if __package__:
@@ -122,9 +121,8 @@ else:
         make_sample_weight,
     )
 
-
 # constants
-STRUCTURE_METHOD = "cosine"  # "cosine" or "within_class".
+STRUCTURE_METHOD = "within_class"  # "within_class or ""cosine".
 GAMMA = 0.5                  # EBIC high-dimensional penalty parameter (Foygel & Drton, 2010).
 EBIC_THRESHOLD = False       # Whether to threshold weak precision-matrix elements.
 PRUNING_RATIO = 0.0          # Fraction of weakest partial-correlation edges to prune.
@@ -448,7 +446,8 @@ def _fit_structure(
     if verbose:
         print(f"Nodes: {len(nodes)}")
     if structure_method == "cosine":
-        # Preserve the original GWoET structure-estimation path.
+        # Estimate the graph from cosine similarities between WoE vectors
+        # (the original GWoET method). The effect of Y is not removed.
         mat = _gen_cosine_similarity_matrix(woe_table)
         pcor_values = _calc_partial_correlations(
             mat,
@@ -499,11 +498,12 @@ def _fit_structure(
         'cross_fitting': cross_fitting,
         'n_splits': n_splits,
         'shuffle': shuffle,
-        # The original random_state is kept. check_random_state() is
-        # applied in _build_transformer(), which reproduces the behavior
-        # of the single-pass implementation. Pass an integer seed so that
-        # every pruning ratio uses the same cross-fitting folds in the
-        # IV filter.
+        # Store random_state as given; _build_transformer() calls
+        # check_random_state() on it for each pruning ratio. With an
+        # integer seed, every ratio therefore uses the same
+        # cross-fitting folds in the IV filter, and the result matches
+        # graphical_woe_transformer() with the same seed. A RandomState
+        # instance is shared instead, so its state advances across calls.
         'random_state': random_state,
     }
 
@@ -1912,6 +1912,78 @@ def _draw_network_graph(
 scikit-learn compliant class that provides methods for graphical WoE transformer.
 """
 class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
+    """
+    Graphical Weight-of-Evidence Transformer (GWoET).
+
+    fit() discretizes numerical variables, transforms all variables into
+    WoE values, and estimates a sparse dependency graph among them with an
+    EBIC-tuned Graphical Lasso. Each remaining edge becomes a candidate
+    pairwise interaction term. After optional percentage pruning of the
+    weakest edges, variables and interaction terms are filtered by their
+    information value (IV).
+
+    transform() returns the retained original variables followed by the
+    selected interaction terms. It does not return WoE values, so the output
+    is meant to be passed to a downstream model (e.g. one-hot encoding +
+    L1 logistic regression, DNB or EBM) in a Pipeline. An interaction of two
+    numerical variables is their product when numeric=True; any other
+    interaction is a categorical column whose values are "level1*level2".
+
+    Use GraphicalWoETransformerCV to select pruning_ratio by inner
+    cross-validation.
+
+    Args:
+      discretizer:
+        Discretization method for numerical variables. "bic" or "mdlp".
+      cross_fitting:
+        Whether to use cross-fitted WoE values for the training data, so
+        that no observation's WoE is estimated from its own target value.
+      n_splits:
+        Number of cross-fitting folds (at least 2). Used only when
+        cross_fitting is True.
+      shuffle:
+        Whether to shuffle before building the cross-fitting folds.
+      structure_method:
+        "within_class": correlation of WoE values after removing the
+        class-specific means (the dependence among X given Y).
+        "cosine": cosine similarity between WoE vectors (the original
+        GWoET method; the effect of Y is not removed).
+      gamma:
+        Non-negative EBIC penalty parameter used to select the Graphical
+        Lasso regularization strength. Larger values give sparser graphs.
+      ebic_threshold:
+        Whether to remove weak precision-matrix elements with the
+        Jankova-van de Geer threshold before EBIC evaluation.
+      pruning_ratio:
+        Fraction in [0, 1) of the weakest nonzero partial-correlation
+        edges removed after EBIC estimation. 0.0 keeps every edge.
+      numeric:
+        If True, numerical variables are output as numerical values;
+        if False, they are output as discretized categories.
+      random_state:
+        Integer seed, RandomState instance or None. Controls the
+        cross-fitting folds.
+      verbose:
+        Whether to print the progress of the estimation.
+
+    Attributes:
+      coef_:
+        Fitted transformer as a dictionary with the keys
+          disc:    discretizers for the original variables,
+          pcor:    EBIC partial-correlation matrix (before percentage
+                   pruning and IV filtering),
+          numeric: the numeric argument used in fit(),
+          nodes:   retained original variables,
+          edges:   selected interaction terms {name: [var1, var2]}.
+        The name follows the package convention; it does not hold
+        regression coefficients.
+      classes_:
+        Class labels of y.
+      n_features_in_:
+        Number of input variables seen in fit().
+      feature_names_in_:
+        Names of the input variables seen in fit().
+    """
 
     def __init__(
         self,
@@ -1954,6 +2026,21 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
         y,
         weight=None,
     ):
+        """
+        Fit the transformer to the training data.
+
+        Args:
+          X:
+            DataFrame of numerical or categorical variables with unique
+            string column names.
+          y:
+            Binary target aligned with X.
+          weight:
+            Optional non-negative sample weights aligned with X.
+
+        Returns:
+          self.
+        """
         ycat = pd.Categorical(y)
         fitted = graphical_woe_transformer(
             X,
@@ -1984,6 +2071,12 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
         self,
         X,
     ):
+        """
+        Return the retained variables and the interaction terms of X.
+
+        The index of X is preserved. Column order matches
+        get_feature_names_out().
+        """
         check_is_fitted(
             self,
             attributes=['coef_', 'classes_'],
@@ -1997,6 +2090,12 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
     def gen_graph_data(
         self,
     ):
+        """
+        Return the fitted graph as a NetworkX Graph.
+
+        Nodes are the retained variables and edges are the selected
+        interaction terms, weighted by their partial correlations.
+        """
         check_is_fitted(
             self,
             attributes=['coef_', 'classes_'],
@@ -2013,6 +2112,12 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
         edge_colors=None,
         **kwds,
     ):
+        """
+        Draw the fitted graph, or the NetworkX Graph G if it is given.
+
+        See draw_graphical_model() for the drawing arguments.
+        Returns the graph and the arguments passed to draw_networkx().
+        """
         check_is_fitted(
             self,
             attributes=['coef_', 'classes_'],
@@ -2042,6 +2147,12 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
     def get_transformer(
         self,
     ):
+        """
+        Return the fitted transformer dictionary (coef_).
+
+        It can be used directly with transform_dataset() and
+        gen_graph_data().
+        """
         check_is_fitted(
             self,
             attributes=['coef_', 'classes_'],
@@ -2052,6 +2163,12 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
     def get_pcor(
         self,
     ):
+        """
+        Return the EBIC partial-correlation matrix as a DataFrame.
+
+        The matrix is taken before percentage pruning and IV filtering, so
+        it can contain edges that are not selected interaction terms.
+        """
         check_is_fitted(
             self,
             attributes=['coef_', 'classes_'],

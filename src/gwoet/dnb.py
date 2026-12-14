@@ -107,7 +107,7 @@ dnb = obj.get_model()
 Author: annyms7519
 Created: 2024-07-05
 Last Modified: 2026-10-07
-Version: 0.9.0.5
+Version: 0.9.0.6
 License: MIT
 
 """
@@ -2408,4 +2408,3 @@ class DiscreteNaiveBayes(BaseEstimator, ClassifierMixin):
         )
 
         return self.coef_
-
