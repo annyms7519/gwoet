@@ -127,7 +127,7 @@ GAMMA = 0.5                  # EBIC high-dimensional penalty parameter (Foygel &
 EBIC_THRESHOLD = False       # Whether to threshold weak precision-matrix elements.
 PRUNING_RATIO = 0.0          # Fraction of weakest partial-correlation edges to prune.
 PRUNING_RATIOS = (0.0, 0.1, 0.2, 0.3, 0.4,
-                  0.5, 0.6, 0.7, 0.8, 0.9)  # Candidates for GraphicalWoETransformerCV.
+                  0.5, 0.6, 0.7, 0.8, 0.9, 1.0)  # Candidates for GraphicalWoETransformerCV.
 SELECTION = "paired"         # "paired" or "best" for GraphicalWoETransformerCV.
 ZERO_TOL = 1e-8              # Numerical tolerance for zero precision entries.
 MIN_IV = 0.02                # Minimum IV used for variable pruning.
