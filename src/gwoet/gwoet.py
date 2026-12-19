@@ -85,9 +85,9 @@ tfm_cv.best_pruning_ratio_
 tfm_cv.cv_results_
 
 
-Author: annyms7519
+Author: Toshiki Mori
 Created: 2024-07-05
-Last modified: 2026-12-13
+Last modified: 2026-12-19
 Version: 0.9.0.6
 License: MIT
 """
@@ -122,7 +122,7 @@ else:
     )
 
 # constants
-STRUCTURE_METHOD = "within_class"  # "within_class or ""cosine".
+STRUCTURE_METHOD = "within_class"  # "within_class" or "cosine".
 GAMMA = 0.5                  # EBIC high-dimensional penalty parameter (Foygel & Drton, 2010).
 EBIC_THRESHOLD = False       # Whether to threshold weak precision-matrix elements.
 PRUNING_RATIO = 0.0          # Fraction of weakest partial-correlation edges to prune.
@@ -238,7 +238,7 @@ def graphical_woe_transformer(
       pruning_ratio:
         Fraction of the weakest nonzero partial-correlation edges to remove
         after EBIC estimation and optional EBIC thresholding. Must be in
-        [0, 1). A value of 0.2 removes approximately the weakest 20%.
+        [0, 1]. A value of 0.2 removes approximately the weakest 20%.
       numeric:
         Whether to keep numerical variables as numerical variables.
         If False, numerical variables are discretized.
@@ -313,8 +313,8 @@ def graphical_woe_transformer(
         pruning_ratio,
         "pruning_ratio",
     )
-    if pruning_ratio >= 1.0:
-        raise ValueError("pruning_ratio must be less than 1.0.")
+    if not 0.0 <= pruning_ratio <= 1.0:
+        raise ValueError("pruning_ratio must be in [0, 1].")
 
     if structure_method not in ("within_class", "cosine"):
         raise ValueError(
@@ -527,8 +527,8 @@ def _build_transformer(
         pruning_ratio,
         "pruning_ratio",
     )
-    if pruning_ratio >= 1.0:
-        raise ValueError("pruning_ratio must be less than 1.0.")
+    if not 0.0 <= pruning_ratio <= 1.0:
+        raise ValueError("pruning_ratio must be in [0, 1].")
 
     X = structure['X']
     X_d = structure['X_d']
@@ -1511,15 +1511,15 @@ def _prune_edges_by_ratio(
       partial_corr:
         Symmetric partial correlation matrix.
       pruning_ratio:
-        Fraction of nonzero edges to remove, in [0, 1).
+        Fraction of nonzero edges to remove, in [0, 1].
 
     Returns:
       Pruned partial correlation matrix.
     """
     _validate_partial_corr_matrix(partial_corr)
     pruning_ratio = _validate_real(pruning_ratio, "pruning_ratio")
-    if pruning_ratio >= 1.0:
-        raise ValueError("pruning_ratio must be less than 1.0.")
+    if not 0.0 <= pruning_ratio <= 1.0:
+        raise ValueError("pruning_ratio must be in [0, 1].")
 
     p = len(partial_corr)
     i, j = np.triu_indices(p, k=1)
@@ -1668,7 +1668,18 @@ def _filter_variables_with_woe(
     if not woe_table.index.equals(y_bool.index):
         raise ValueError("WoE and y_bool indices must be aligned.")
 
-    iv = woe_table.loc[y_bool].mean() - woe_table.loc[~y_bool].mean()
+    if weight is None:
+        iv = woe_table.loc[y_bool].mean() - woe_table.loc[~y_bool].mean()
+    else:
+        weight = np.asarray(weight, dtype=float)
+        if len(weight) != len(woe_table):
+            raise ValueError("weight must be aligned with X_d.")
+        w = pd.Series(weight, index=woe_table.index)
+        w1, w0 = w[y_bool], w[~y_bool]
+        iv = (
+            woe_table.loc[y_bool].mul(w1, axis=0).sum() / w1.sum()
+            - woe_table.loc[~y_bool].mul(w0, axis=0).sum() / w0.sum()
+        )
     selected_vars = iv.index[iv > MIN_IV].tolist()
 
     if verbose:
@@ -1744,7 +1755,7 @@ def draw_graphical_model(
         Fitted graphical WoE transformer or NetworkX Graph.
       pos:
         Dictionary specifying node positions.
-        If None, networkx.spring_layout() is used.
+        If None, networkx.kamada_kawai_layout() is used.
       width_scale:
         Positive scale factor applied to edge widths based on the
         absolute partial correlation coefficients.
@@ -1955,7 +1966,7 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
         Whether to remove weak precision-matrix elements with the
         Jankova-van de Geer threshold before EBIC evaluation.
       pruning_ratio:
-        Fraction in [0, 1) of the weakest nonzero partial-correlation
+        Fraction in [0, 1] of the weakest nonzero partial-correlation
         edges removed after EBIC estimation. 0.0 keeps every edge.
       numeric:
         If True, numerical variables are output as numerical values;
@@ -2339,8 +2350,8 @@ class GraphicalWoETransformerCV(GraphicalWoETransformer):
         # Ratio 0.0 is the reference of the paired differences.
         ratios.add(0.0)
         ratios = sorted(ratios)
-        if ratios[-1] >= 1.0:
-            raise ValueError("pruning_ratios must be less than 1.0.")
+        if ratios[-1] > 1.0:
+            raise ValueError("pruning_ratios must be in [0, 1].")
 
         if not isinstance(X, pd.DataFrame):
             raise TypeError("X must be a pandas DataFrame.")
