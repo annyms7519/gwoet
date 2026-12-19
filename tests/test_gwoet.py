@@ -22,14 +22,12 @@ from sklearn.pipeline import Pipeline
 from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted
 
-
 from gwoet import (
     GraphicalWoETransformer,
     GraphicalWoETransformerCV,
     graphical_woe_transformer,
     transform_dataset,
 )
-
 
 # Access private helpers in the actual implementation module.
 g = import_module(graphical_woe_transformer.__module__)
@@ -90,6 +88,7 @@ def test_removed_target_degree_and_l1_api_are_absent():
         (0.2, 36),   # floor(45 * 0.2) = 9 removed
         (0.5, 23),   # floor(45 * 0.5) = 22 removed
         (0.99, 1),   # floor(45 * 0.99) = 44 removed
+        (1.0, 0),    # floor(45 * 1.0) = 45 removed: no interactions
     ],
 )
 def test_pruning_ratio_edge_count(dense_pcor, ratio, expected_count):
@@ -131,6 +130,22 @@ def test_pruning_ratio_zero_returns_equal_copy(dense_pcor):
     assert pruned is not dense_pcor
 
 
+def test_pruning_ratio_one_removes_every_edge(dense_pcor):
+    original = dense_pcor.copy()
+    pruned = g._prune_edges_by_ratio(dense_pcor, 1.0)
+
+    np.testing.assert_array_equal(pruned, np.eye(10))
+    # The input matrix is not modified in place.
+    np.testing.assert_array_equal(dense_pcor, original)
+    assert pruned is not dense_pcor
+
+
+def test_pruning_ratio_one_on_empty_graph():
+    pruned = g._prune_edges_by_ratio(np.eye(4), 1.0)
+
+    np.testing.assert_array_equal(pruned, np.eye(4))
+
+
 def test_pruning_ignores_tiny_edges():
     mat = np.eye(3)
     mat[0, 1] = mat[1, 0] = 0.6
@@ -148,7 +163,7 @@ def test_pruning_ignores_tiny_edges():
     "value",
     [
         -0.1,
-        1.0,
+        1.0000001,
         1.1,
         True,
         np.bool_(True),
@@ -250,7 +265,7 @@ def test_actual_ebic():
 
 @pytest.mark.parametrize("cross_fitting", [False, True])
 @pytest.mark.parametrize("ebic_threshold", [False, True])
-@pytest.mark.parametrize("pruning_ratio", [0.0, 0.2])
+@pytest.mark.parametrize("pruning_ratio", [0.0, 0.2, 1.0])
 def test_pipeline_wiring(cross_fitting, ebic_threshold, pruning_ratio):
     rng = np.random.RandomState(31)
     X = pd.DataFrame(
@@ -281,6 +296,10 @@ def test_pipeline_wiring(cross_fitting, ebic_threshold, pruning_ratio):
         set(pair) <= set(model["nodes"])
         for pair in model["edges"].values()
     )
+    if pruning_ratio == 1.0:
+        assert model["edges"] == {}
+        assert list(fitted) == model["nodes"]
+        assert not any("*" in name for name in fitted.columns)
 
     cloned = clone(tfm)
     assert cloned.structure_method == tfm.structure_method
@@ -414,7 +433,7 @@ def test_discretized_transform_and_input_names():
     "value",
     [
         -0.1,
-        1.0,
+        1.0000001,
         1.5,
         True,
         np.bool_(True),
@@ -489,6 +508,7 @@ def graph_wiring(monkeypatch, dense_pcor):
         (0.1, 41),
         (0.2, 36),
         (0.5, 23),
+        (1.0, 0),
     ],
 )
 def test_full_ebic_survives_percentage_and_iv_pruning(
@@ -524,6 +544,83 @@ def test_full_ebic_survives_percentage_and_iv_pruning(
 
     graph = g.gen_graph_data(model)
     assert len(graph.edges) == min(1, count)
+
+
+def test_pruning_ratio_one_keeps_all_nodes_without_iv_loss(
+    monkeypatch,
+    graph_wiring,
+):
+    X, y, expected, calls = graph_wiring
+    seen = []
+
+    def selection(X, y, nodes, edges, *args, **kwargs):
+        seen.append(edges.copy())
+        return list(nodes) + list(edges)
+
+    monkeypatch.setattr(g, "_filter_variables_with_woe", selection)
+
+    model = graphical_woe_transformer(X, y, pruning_ratio=1.0, gamma=0.5)
+
+    assert len(calls) == 1
+    # No interaction candidate reaches the IV filter.
+    assert seen == [{}]
+    assert model["edges"] == {}
+    assert model["nodes"] == list(X)
+    # The stored pcor is still the full EBIC estimate.
+    np.testing.assert_array_equal(model["pcor"], expected)
+
+    out = transform_dataset(model, X)
+    assert list(out) == list(X)
+    assert out.index.equals(X.index)
+
+
+def test_pruning_ratio_one_applies_iv_filter_to_main_effects(
+    monkeypatch,
+    graph_wiring,
+):
+    """ratio=1.0 equals a main-effects-only GWoET: IV still prunes nodes."""
+    X, y, expected, _ = graph_wiring
+    monkeypatch.setattr(
+        g,
+        "_filter_variables_with_woe",
+        lambda X, y, nodes, edges, *a, **k: ["v0", "v3"],
+    )
+
+    model = graphical_woe_transformer(X, y, pruning_ratio=1.0, gamma=0.5)
+
+    assert model["edges"] == {}
+    assert model["nodes"] == ["v0", "v3"]
+    np.testing.assert_array_equal(model["pcor"], expected)
+    assert list(transform_dataset(model, X)) == ["v0", "v3"]
+
+
+def test_pruning_ratio_one_post_iv_fallback(monkeypatch, graph_wiring):
+    X, y, expected, _ = graph_wiring
+    monkeypatch.setattr(
+        g,
+        "_filter_variables_with_woe",
+        lambda *a, **k: [],
+    )
+
+    model = graphical_woe_transformer(X, y, pruning_ratio=1.0, gamma=0.5)
+
+    assert model["nodes"] == list(X)
+    assert model["edges"] == {}
+    np.testing.assert_array_equal(model["pcor"], expected)
+
+
+def test_class_pruning_ratio_one_matches_function(monkeypatch, graph_wiring):
+    X, y, _, _ = graph_wiring
+    monkeypatch.setattr(g, "_filter_variables_with_woe", _keep_all)
+
+    kwargs = dict(gamma=0.5, pruning_ratio=1.0, random_state=13)
+    tfm = GraphicalWoETransformer(**kwargs).fit(X, y)
+    direct = graphical_woe_transformer(X, y, **kwargs)
+
+    assert tfm.get_transformer()["edges"] == direct["edges"] == {}
+    assert tfm.get_transformer()["nodes"] == direct["nodes"]
+    assert list(tfm.get_feature_names_out()) == direct["nodes"]
+    assert len(tfm.gen_graph_data().edges) == 0
 
 
 @pytest.mark.parametrize("ebic_threshold", [False, True])
@@ -832,15 +929,15 @@ def test_structure_is_fitted_once_and_reused_for_all_ratios(
 
     counts = {
         ratio: len(g._build_transformer(structure, ratio)["edges"])
-        for ratio in (0.0, 0.1, 0.2, 0.5)
+        for ratio in (0.0, 0.1, 0.2, 0.5, 1.0)
     }
 
     # Building transformers for several ratios does not refit the graph.
     assert len(calls) == 1
-    assert counts == {0.0: 45, 0.1: 41, 0.2: 36, 0.5: 23}
+    assert counts == {0.0: 45, 0.1: 41, 0.2: 36, 0.5: 23, 1.0: 0}
 
 
-@pytest.mark.parametrize("ratio", [0.0, 0.2, 0.5])
+@pytest.mark.parametrize("ratio", [0.0, 0.2, 0.5, 1.0])
 def test_two_stage_fit_equals_single_call(monkeypatch, graph_wiring, ratio):
     X, y, _, _ = graph_wiring
     monkeypatch.setattr(g, "_filter_variables_with_woe", _keep_all)
@@ -873,7 +970,7 @@ def test_build_transformer_returns_fallback_unchanged():
     assert g._build_transformer({"fallback": fallback}, 0.5) is fallback
 
 
-@pytest.mark.parametrize("value", [-0.1, 1.0, True, np.nan, "0.2"])
+@pytest.mark.parametrize("value", [-0.1, 1.1, True, np.nan, "0.2"])
 def test_build_transformer_rejects_invalid_ratio(monkeypatch, graph_wiring, value):
     X, y, _, _ = graph_wiring
     monkeypatch.setattr(g, "_filter_variables_with_woe", _keep_all)
@@ -932,7 +1029,9 @@ def test_cv_defaults():
     assert isinstance(g.PRUNING_RATIOS, tuple)
     assert est.pruning_ratios is g.PRUNING_RATIOS
     assert 0.0 in g.PRUNING_RATIOS
-    assert all(0.0 <= r < 1.0 for r in g.PRUNING_RATIOS)
+    # 1.0 (no interactions) is a default candidate.
+    assert 1.0 in g.PRUNING_RATIOS
+    assert all(0.0 <= r <= 1.0 for r in g.PRUNING_RATIOS)
 
 
 @pytest.mark.parametrize(
@@ -944,7 +1043,7 @@ def test_cv_defaults():
         {"structure_method": "bad"},
         {"tolerance": -0.01},
         {"tolerance": True},
-        {"pruning_ratios": (0.0, 1.0)},
+        {"pruning_ratios": (0.0, 1.1)},
         {"pruning_ratios": (0.0, -0.1)},
     ],
 )
@@ -980,7 +1079,7 @@ def test_cv_not_fitted():
 # ============================================================
 
 N_NODES = 10
-EDGES = {0.0: 45, 0.1: 41, 0.2: 36, 0.5: 23}
+EDGES = {0.0: 45, 0.1: 41, 0.2: 36, 0.5: 23, 1.0: 0}
 BASE = [0.80, 0.72, 0.88, 0.75, 0.83]
 
 
@@ -1108,6 +1207,66 @@ def test_cv_best_selects_highest_mean(monkeypatch, cv_wiring):
     assert _fit_cv(X, y, selection="best").best_pruning_ratio_ == pytest.approx(0.2)
 
 
+RATIOS_WITH_ONE = (0.0, 0.1, 0.2, 0.5, 1.0)
+
+
+def test_cv_best_can_select_no_interactions(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    scores = dict(SCORES)
+    scores[1.0] = [b + 0.01 for b in BASE]
+    _patch_scorer(monkeypatch, scores)
+
+    est = _fit_cv(X, y, pruning_ratios=RATIOS_WITH_ONE, selection="best")
+
+    assert est.best_pruning_ratio_ == pytest.approx(1.0)
+    assert est.get_transformer()["edges"] == {}
+    assert len(est.transform(X).columns) == N_NODES
+    res = est.cv_results_.set_index("pruning_ratio")
+    assert res.loc[1.0, "mean_n_interactions"] == 0
+
+
+def test_cv_paired_selects_no_interactions_on_tie(monkeypatch, cv_wiring):
+    """With no loss, the sparsest candidate (no interactions) is chosen."""
+    X, y, _ = cv_wiring
+    scores = dict(SCORES)
+    scores[1.0] = BASE
+    _patch_scorer(monkeypatch, scores)
+
+    est = _fit_cv(X, y, pruning_ratios=RATIOS_WITH_ONE, selection="paired")
+
+    assert est.best_pruning_ratio_ == pytest.approx(1.0)
+    assert est.get_transformer()["edges"] == {}
+    flags = est.cv_results_.set_index("pruning_ratio")["within_tolerance"]
+    assert flags.loc[1.0]
+
+
+def test_cv_paired_rejects_no_interactions_when_they_help(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    scores = dict(SCORES)
+    scores[1.0] = [b + d for b, d in zip(BASE, [-0.03, -0.02, -0.03, -0.02, -0.03])]
+    _patch_scorer(monkeypatch, scores)
+
+    est = _fit_cv(X, y, pruning_ratios=RATIOS_WITH_ONE, selection="paired")
+
+    assert est.best_pruning_ratio_ == pytest.approx(0.1)
+    flags = est.cv_results_.set_index("pruning_ratio")["within_tolerance"]
+    assert not flags.loc[1.0]
+
+
+def test_cv_results_list_ratio_one(monkeypatch, cv_wiring):
+    X, y, calls = cv_wiring
+    scores = dict(SCORES)
+    scores[1.0] = BASE
+    _patch_scorer(monkeypatch, scores)
+
+    est = _fit_cv(X, y, pruning_ratios=RATIOS_WITH_ONE)
+
+    assert list(est.cv_results_["pruning_ratio"]) == list(RATIOS_WITH_ONE)
+    assert list(est.cv_results_["mean_n_interactions"]) == [45, 41, 36, 23, 0]
+    # Adding 1.0 does not add graph fits: 5 inner folds + 1 refit.
+    assert len(calls) == 6
+
+
 def test_cv_zero_ratio_is_added(monkeypatch, cv_wiring):
     X, y, _ = cv_wiring
     _patch_scorer(monkeypatch, SCORES)
@@ -1201,16 +1360,37 @@ def _logit():
 def test_cv_end_to_end(numeric_data, selection):
     X, y = numeric_data
     est = GraphicalWoETransformerCV(
-        estimator=_logit(), pruning_ratios=(0.0, 0.3, 0.6), cv=3,
+        estimator=_logit(), pruning_ratios=(0.0, 0.3, 0.6, 1.0), cv=3,
         selection=selection, random_state=0,
     ).fit(X, y)
 
-    assert est.best_pruning_ratio_ in (0.0, 0.3, 0.6)
-    assert list(est.cv_results_["pruning_ratio"]) == [0.0, 0.3, 0.6]
+    assert est.best_pruning_ratio_ in (0.0, 0.3, 0.6, 1.0)
+    assert list(est.cv_results_["pruning_ratio"]) == [0.0, 0.3, 0.6, 1.0]
     assert est.cv_results_["mean_score"].between(0.0, 1.0).all()
     out = est.transform(X)
     assert out.index.equals(X.index)
     assert list(out) == list(est.get_feature_names_out())
+
+
+def test_fixed_transformer_ratio_one_end_to_end(numeric_data):
+    """Real WoE and Graphical Lasso: the graph is estimated, but no
+    interaction term is output."""
+    X, y = numeric_data
+    tfm = GraphicalWoETransformer(pruning_ratio=1.0, random_state=0)
+    out = tfm.fit_transform(X, y)
+    model = tfm.get_transformer()
+
+    assert model["edges"] == {}
+    assert list(out) == model["nodes"]
+    assert not any("*" in name for name in out.columns)
+    assert out.index.equals(X.index)
+    # The full EBIC estimate is kept for inspection even though no edge is used.
+    assert model["pcor"].shape[0] >= len(model["nodes"])
+
+    # Same nodes as the ratio-0.0 fit: only the interaction terms differ.
+    full = GraphicalWoETransformer(pruning_ratio=0.0, random_state=0).fit(X, y)
+    assert set(model["nodes"]) <= set(full.get_transformer()["nodes"])
+    np.testing.assert_array_equal(tfm.get_pcor(), full.get_pcor())
 
 
 def test_cv_refit_matches_fixed_transformer(numeric_data):
