@@ -107,7 +107,7 @@ dnb = obj.get_model()
 Author: annyms7519
 Created: 2024-07-05
 Last Modified: 2026-10-07
-Version: 0.9.0.6
+Version: 0.9.0.7
 License: MIT
 
 """

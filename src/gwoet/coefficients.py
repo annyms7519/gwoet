@@ -18,7 +18,7 @@ plot_logistic_feature_coefficients:
 Author: annyms7519
 Created: 2024-07-05
 Last modified: 2026-12-13
-Version: 0.9.0.5
+Version: 0.9.0.7
 License: MIT
 """
 

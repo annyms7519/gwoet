@@ -87,8 +87,8 @@ tfm_cv.cv_results_
 
 Author: Toshiki Mori
 Created: 2024-07-05
-Last modified: 2026-12-19
-Version: 0.9.0.6
+Last modified: 2026-12-25
+Version: 0.9.0.7
 License: MIT
 """
 import matplotlib.pyplot as plt
@@ -130,7 +130,7 @@ PRUNING_RATIOS = (0.0, 0.1, 0.2, 0.3, 0.4,
                   0.5, 0.6, 0.7, 0.8, 0.9, 1.0)  # Candidates for GraphicalWoETransformerCV.
 SELECTION = "paired"         # "paired" or "best" for GraphicalWoETransformerCV.
 ZERO_TOL = 1e-8              # Numerical tolerance for zero precision entries.
-MIN_IV = 0.02                # Minimum IV used for variable pruning.
+MIN_IV = 0.02                # Default minimum IV for variable pruning (min_iv).
 
 
 def _validate_real(
@@ -176,6 +176,34 @@ def _validate_real(
     return value
 
 
+def _validate_min_iv(
+    value,
+):
+    """
+    Validate min_iv: a real number or -inf (-inf disables IV pruning).
+
+    Negative values are allowed because cross-fitted IV can be negative.
+    """
+    if (
+        not isinstance(
+            value,
+            (int, float, np.integer, np.floating),
+        )
+        or isinstance(
+            value,
+            (bool, np.bool_),
+        )
+    ):
+        raise TypeError("min_iv must be a real number.")
+
+    value = float(value)
+
+    if np.isnan(value) or value == np.inf:
+        raise ValueError("min_iv must be finite or -inf.")
+
+    return value
+
+
 # ============================================================
 # Graphical WoE transformer
 # ============================================================
@@ -193,6 +221,7 @@ def graphical_woe_transformer(
     gamma=GAMMA,
     ebic_threshold=EBIC_THRESHOLD,
     pruning_ratio=PRUNING_RATIO,
+    min_iv=MIN_IV,
     numeric=True,
     random_state=None,
     verbose=False,
@@ -239,6 +268,12 @@ def graphical_woe_transformer(
         Fraction of the weakest nonzero partial-correlation edges to remove
         after EBIC estimation and optional EBIC thresholding. Must be in
         [0, 1]. A value of 0.2 removes approximately the weakest 20%.
+        A value of 1.0 removes every edge (no interaction terms); the
+        Graphical Lasso is then skipped and pcor is the identity matrix.
+      min_iv:
+        Minimum information value (IV). Variables and interaction terms
+        with IV <= min_iv are removed. -inf keeps every variable that
+        has a nonzero WoE vector (zero-norm variables are always removed).
       numeric:
         Whether to keep numerical variables as numerical variables.
         If False, numerical variables are discretized.
@@ -253,7 +288,8 @@ def graphical_woe_transformer(
           Dictionary of discretizers whose keys are variable names.
         pcor:
           Full EBIC-estimated partial correlation matrix, before percentage
-          pruning or IV pruning. Zero-norm WoE variables are excluded from
+          pruning or IV pruning. With pruning_ratio=1.0 the graph is not
+          estimated and this is the identity matrix. Zero-norm WoE variables are excluded from
           estimation. For within_class, variables with zero within-class
           variance remain as isolated nodes (diagonal 1, edges 0), so
           they can still contribute main effects. This matrix may
@@ -316,6 +352,8 @@ def graphical_woe_transformer(
     if not 0.0 <= pruning_ratio <= 1.0:
         raise ValueError("pruning_ratio must be in [0, 1].")
 
+    min_iv = _validate_min_iv(min_iv)
+
     if structure_method not in ("within_class", "cosine"):
         raise ValueError(
             "structure_method must be 'within_class' or 'cosine'."
@@ -360,12 +398,15 @@ def graphical_woe_transformer(
         ebic_threshold=ebic_threshold,
         numeric=numeric,
         random_state=random_state,
+        # pruning_ratio=1.0 removes every edge, so the graph is not needed.
+        estimate_graph=pruning_ratio < 1.0,
         verbose=verbose,
     )
 
     return _build_transformer(
         structure,
         pruning_ratio,
+        min_iv=min_iv,
         verbose=verbose,
     )
 
@@ -384,6 +425,7 @@ def _fit_structure(
     ebic_threshold,
     numeric,
     random_state,
+    estimate_graph=True,
     verbose=False,
 ):
     """
@@ -393,6 +435,11 @@ def _fit_structure(
     (for either structure_method) do not depend on pruning_ratio. Their
     result can therefore be reused to build transformers for several
     pruning ratios (see _build_transformer()).
+
+    If estimate_graph is False, the similarity matrix and the Graphical
+    Lasso are skipped and pcor is the identity matrix (no candidate edges).
+    Discretization, training WoE and the removal of zero-norm variables are
+    the same, so the main effects selected afterwards do not change.
 
     Returns:
       Dict describing the fitted structure. If all original WoE vectors
@@ -445,7 +492,12 @@ def _fit_structure(
     nodes = list(woe_table.columns)
     if verbose:
         print(f"Nodes: {len(nodes)}")
-    if structure_method == "cosine":
+    if not estimate_graph:
+        # No interaction terms are wanted: skip the graph estimation.
+        pcor_values = np.eye(len(nodes), dtype=float)
+        if verbose:
+            print("Graph estimation skipped (no interaction terms).")
+    elif structure_method == "cosine":
         # Estimate the graph from cosine similarities between WoE vectors
         # (the original GWoET method). The effect of Y is not removed.
         mat = _gen_cosine_similarity_matrix(woe_table)
@@ -512,6 +564,7 @@ def _build_transformer(
     structure,
     pruning_ratio,
     *,
+    min_iv=MIN_IV,
     verbose=False,
 ):
     """
@@ -529,6 +582,7 @@ def _build_transformer(
     )
     if not 0.0 <= pruning_ratio <= 1.0:
         raise ValueError("pruning_ratio must be in [0, 1].")
+    min_iv = _validate_min_iv(min_iv)
 
     X = structure['X']
     X_d = structure['X_d']
@@ -586,6 +640,7 @@ def _build_transformer(
         n_splits=n_splits,
         shuffle=shuffle,
         random_state=random_state,
+        min_iv=min_iv,
         verbose=verbose,
     )
 
@@ -1619,6 +1674,7 @@ def _filter_variables_with_woe(
     n_splits=5,
     shuffle=True,
     random_state=None,
+    min_iv=MIN_IV,
     verbose=False,
 ):
     """
@@ -1626,7 +1682,7 @@ def _filter_variables_with_woe(
 
     This internal function constructs a DataFrame containing the specified
     node and interaction variables, transforms them into Weight of Evidence
-    (WoE) values, and retains variables with IV larger than MIN_IV.
+    (WoE) values, and retains variables with IV larger than min_iv.
     """
     if not isinstance(X_d, pd.DataFrame):
         raise TypeError("X_d must be a pandas DataFrame.")
@@ -1680,7 +1736,7 @@ def _filter_variables_with_woe(
             woe_table.loc[y_bool].mul(w1, axis=0).sum() / w1.sum()
             - woe_table.loc[~y_bool].mul(w0, axis=0).sum() / w0.sum()
         )
-    selected_vars = iv.index[iv > MIN_IV].tolist()
+    selected_vars = iv.index[iv > min_iv].tolist()
 
     if verbose:
         print(f"selected variables by IV: {len(selected_vars)}")
@@ -1967,7 +2023,11 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
         Jankova-van de Geer threshold before EBIC evaluation.
       pruning_ratio:
         Fraction in [0, 1] of the weakest nonzero partial-correlation
-        edges removed after EBIC estimation. 0.0 keeps every edge.
+        edges removed after EBIC estimation. 0.0 keeps every edge; 1.0
+        removes every edge and skips the Graphical Lasso (faster).
+      min_iv:
+        Minimum information value; variables and interaction terms with
+        IV <= min_iv are removed. -inf disables IV pruning.
       numeric:
         If True, numerical variables are output as numerical values;
         if False, they are output as discretized categories.
@@ -1982,7 +2042,8 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
         Fitted transformer as a dictionary with the keys
           disc:    discretizers for the original variables,
           pcor:    EBIC partial-correlation matrix (before percentage
-                   pruning and IV filtering),
+                   pruning and IV filtering; the identity matrix when
+                   pruning_ratio=1.0, because the graph is not estimated),
           numeric: the numeric argument used in fit(),
           nodes:   retained original variables,
           edges:   selected interaction terms {name: [var1, var2]}.
@@ -2007,6 +2068,7 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
         gamma=GAMMA,
         ebic_threshold=EBIC_THRESHOLD,
         pruning_ratio=PRUNING_RATIO,
+        min_iv=MIN_IV,
         numeric=True,
         random_state=None,
         verbose=False,
@@ -2019,6 +2081,7 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
         self.gamma = gamma
         self.ebic_threshold = ebic_threshold
         self.pruning_ratio = pruning_ratio
+        self.min_iv = min_iv
         self.numeric = numeric
         self.random_state = random_state
         self.verbose = verbose
@@ -2065,6 +2128,7 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
             gamma=self.gamma,
             ebic_threshold=self.ebic_threshold,
             pruning_ratio=self.pruning_ratio,
+            min_iv=self.min_iv,
             numeric=self.numeric,
             random_state=self.random_state,
             verbose=self.verbose,
@@ -2224,13 +2288,14 @@ class GraphicalWoETransformerCV(GraphicalWoETransformer):
     candidate pruning ratios are built from it. Each candidate is scored by
     fitting a clone of `estimator` on the transformed inner-training data.
     After selection, the transformer is refitted on all data with the
-    selected ratio.
+    selected ratio (if 1.0 is selected, the refit skips the Graphical Lasso).
 
     Use this class inside a Pipeline with the same downstream estimator and
     evaluate the Pipeline with an outer CV (nested CV). The outer test fold
     is then never used for selecting pruning_ratio.
 
-    Args (in addition to GraphicalWoETransformer, except pruning_ratio):
+    Args (in addition to GraphicalWoETransformer, except pruning_ratio;
+    min_iv is applied to every candidate and to the final refit):
       estimator:
         Downstream estimator (or Pipeline) that accepts the output of
         transform(), e.g. the same L1 pipeline used after GWoET.
@@ -2281,6 +2346,7 @@ class GraphicalWoETransformerCV(GraphicalWoETransformer):
         structure_method=STRUCTURE_METHOD,
         gamma=GAMMA,
         ebic_threshold=EBIC_THRESHOLD,
+        min_iv=MIN_IV,
         numeric=True,
         random_state=None,
         verbose=False,
@@ -2298,6 +2364,7 @@ class GraphicalWoETransformerCV(GraphicalWoETransformer):
         self.structure_method = structure_method
         self.gamma = gamma
         self.ebic_threshold = ebic_threshold
+        self.min_iv = min_iv
         self.numeric = numeric
         self.random_state = random_state
         self.verbose = verbose
@@ -2343,6 +2410,7 @@ class GraphicalWoETransformerCV(GraphicalWoETransformer):
             None if self.tolerance is None
             else _validate_real(self.tolerance, "tolerance")
         )
+        min_iv = _validate_min_iv(self.min_iv)
 
         ratios = {
             _validate_real(r, "pruning_ratio") for r in self.pruning_ratios
@@ -2384,7 +2452,7 @@ class GraphicalWoETransformerCV(GraphicalWoETransformer):
             structure = self._fit_structure_on(X_tr, y_tr, w_tr, seed)
 
             for r in ratios:
-                tfm = _build_transformer(structure, r)
+                tfm = _build_transformer(structure, r, min_iv=min_iv)
                 Z_tr = transform_dataset(tfm, X_tr)
                 Z_va = transform_dataset(tfm, X_va)
                 est = clone(self.estimator).fit(Z_tr, y_tr)
@@ -2451,6 +2519,7 @@ class GraphicalWoETransformerCV(GraphicalWoETransformer):
             gamma=self.gamma,
             ebic_threshold=self.ebic_threshold,
             pruning_ratio=self.best_pruning_ratio_,
+            min_iv=min_iv,
             numeric=self.numeric,
             random_state=seed,
             verbose=self.verbose,

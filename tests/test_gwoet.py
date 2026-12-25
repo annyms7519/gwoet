@@ -508,7 +508,6 @@ def graph_wiring(monkeypatch, dense_pcor):
         (0.1, 41),
         (0.2, 36),
         (0.5, 23),
-        (1.0, 0),
     ],
 )
 def test_full_ebic_survives_percentage_and_iv_pruning(
@@ -561,13 +560,15 @@ def test_pruning_ratio_one_keeps_all_nodes_without_iv_loss(
 
     model = graphical_woe_transformer(X, y, pruning_ratio=1.0, gamma=0.5)
 
-    assert len(calls) == 1
+    # The Graphical Lasso is skipped for ratio 1.0.
+    assert len(calls) == 0
     # No interaction candidate reaches the IV filter.
     assert seen == [{}]
     assert model["edges"] == {}
     assert model["nodes"] == list(X)
-    # The stored pcor is still the full EBIC estimate.
-    np.testing.assert_array_equal(model["pcor"], expected)
+    # The graph is not estimated: pcor is the identity matrix.
+    np.testing.assert_array_equal(model["pcor"], np.eye(len(X.columns)))
+    assert list(model["pcor"]) == list(X)
 
     out = transform_dataset(model, X)
     assert list(out) == list(X)
@@ -590,7 +591,7 @@ def test_pruning_ratio_one_applies_iv_filter_to_main_effects(
 
     assert model["edges"] == {}
     assert model["nodes"] == ["v0", "v3"]
-    np.testing.assert_array_equal(model["pcor"], expected)
+    np.testing.assert_array_equal(model["pcor"], np.eye(len(X.columns)))
     assert list(transform_dataset(model, X)) == ["v0", "v3"]
 
 
@@ -606,7 +607,7 @@ def test_pruning_ratio_one_post_iv_fallback(monkeypatch, graph_wiring):
 
     assert model["nodes"] == list(X)
     assert model["edges"] == {}
-    np.testing.assert_array_equal(model["pcor"], expected)
+    np.testing.assert_array_equal(model["pcor"], np.eye(len(X.columns)))
 
 
 def test_class_pruning_ratio_one_matches_function(monkeypatch, graph_wiring):
@@ -955,7 +956,7 @@ def test_two_stage_fit_equals_single_call(monkeypatch, graph_wiring, ratio):
     )
     single = graphical_woe_transformer(X, y, pruning_ratio=ratio, **kwargs)
     two_stage = g._build_transformer(
-        g._fit_structure(X, y, np.ones(len(X)), **kwargs),
+        g._fit_structure(X, y, np.ones(len(X)), estimate_graph=ratio < 1.0, **kwargs),
         ratio,
     )
 
@@ -991,7 +992,7 @@ def test_build_transformer_rejects_invalid_ratio(monkeypatch, graph_wiring, valu
 CV_PARAMS = {
     "estimator", "pruning_ratios", "cv", "scoring", "selection", "tolerance",
     "discretizer", "cross_fitting", "n_splits", "shuffle", "structure_method",
-    "gamma", "ebic_threshold", "numeric", "random_state", "verbose",
+    "gamma", "ebic_threshold", "min_iv", "numeric", "random_state", "verbose",
 }
 
 
@@ -1263,8 +1264,10 @@ def test_cv_results_list_ratio_one(monkeypatch, cv_wiring):
 
     assert list(est.cv_results_["pruning_ratio"]) == list(RATIOS_WITH_ONE)
     assert list(est.cv_results_["mean_n_interactions"]) == [45, 41, 36, 23, 0]
-    # Adding 1.0 does not add graph fits: 5 inner folds + 1 refit.
-    assert len(calls) == 6
+    # Adding 1.0 does not add graph fits. 1.0 is selected (tie, sparsest),
+    # so the refit skips the Graphical Lasso: 5 inner folds + 0.
+    assert est.best_pruning_ratio_ == pytest.approx(1.0)
+    assert len(calls) == 5
 
 
 def test_cv_zero_ratio_is_added(monkeypatch, cv_wiring):
@@ -1384,13 +1387,15 @@ def test_fixed_transformer_ratio_one_end_to_end(numeric_data):
     assert list(out) == model["nodes"]
     assert not any("*" in name for name in out.columns)
     assert out.index.equals(X.index)
-    # The full EBIC estimate is kept for inspection even though no edge is used.
-    assert model["pcor"].shape[0] >= len(model["nodes"])
+    # The graph is not estimated: pcor is an identity matrix over the
+    # nonzero-norm variables.
+    pcor = tfm.get_pcor()
+    np.testing.assert_array_equal(pcor.to_numpy(), np.eye(len(pcor)))
+    assert set(model["nodes"]) <= set(pcor.columns)
 
-    # Same nodes as the ratio-0.0 fit: only the interaction terms differ.
+    # Same main effects as pruning every edge of an estimated graph.
     full = GraphicalWoETransformer(pruning_ratio=0.0, random_state=0).fit(X, y)
     assert set(model["nodes"]) <= set(full.get_transformer()["nodes"])
-    np.testing.assert_array_equal(tfm.get_pcor(), full.get_pcor())
 
 
 def test_cv_refit_matches_fixed_transformer(numeric_data):
@@ -1455,3 +1460,167 @@ def test_cv_in_pipeline_with_nested_cv(numeric_data):
 
     assert len(scores) == 3
     assert np.all((scores >= 0.0) & (scores <= 1.0))
+
+# ============================================================
+# min_iv: minimum information value for IV pruning
+# ============================================================
+
+def test_min_iv_defaults():
+    assert graphical_woe_transformer.__kwdefaults__["min_iv"] == g.MIN_IV
+    assert GraphicalWoETransformer().min_iv == g.MIN_IV
+    assert GraphicalWoETransformerCV().min_iv == g.MIN_IV
+    assert inspect.signature(g._build_transformer).parameters["min_iv"].default == g.MIN_IV
+    assert inspect.signature(g._filter_variables_with_woe).parameters["min_iv"].default == g.MIN_IV
+
+
+def test_min_iv_clone():
+    tfm = GraphicalWoETransformer(min_iv=0.1)
+    assert clone(tfm).min_iv == 0.1
+    cv = GraphicalWoETransformerCV(estimator=DummyClassifier(), min_iv=-np.inf)
+    assert clone(cv).min_iv == -np.inf
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, "0.1", True, np.bool_(True), [0.1]])
+def test_invalid_min_iv(value):
+    X = pd.DataFrame({"a": [0, 1] * 10, "b": [1, 0] * 10})
+    y = [0, 1] * 10
+    with pytest.raises((TypeError, ValueError)):
+        graphical_woe_transformer(X, y, min_iv=value)
+    with pytest.raises((TypeError, ValueError)):
+        GraphicalWoETransformer(min_iv=value).fit(X, y)
+    with pytest.raises((TypeError, ValueError)):
+        GraphicalWoETransformerCV(estimator=DummyClassifier(), cv=2,
+                                  min_iv=value).fit(X, y)
+
+
+@pytest.mark.parametrize("value", [-np.inf, -0.5, 0.0, 0.02, 0.3])
+def test_valid_min_iv(value):
+    X = pd.DataFrame({"a": [0, 1] * 10, "b": [1, 0] * 10})
+    graphical_woe_transformer(X, [0, 1] * 10, min_iv=value)
+
+
+def test_min_iv_forwarded_to_filter(monkeypatch, graph_wiring):
+    X, y, _, _ = graph_wiring
+    seen = []
+
+    def selection(X, y, nodes, edges, *args, **kwargs):
+        seen.append(kwargs["min_iv"])
+        return list(nodes) + list(edges)
+
+    monkeypatch.setattr(g, "_filter_variables_with_woe", selection)
+
+    graphical_woe_transformer(X, y, min_iv=0.123)
+    GraphicalWoETransformer(min_iv=0.456).fit(X, y)
+    assert seen == [0.123, 0.456]
+
+
+def test_cv_forwards_min_iv_to_every_candidate_and_refit(monkeypatch, cv_wiring):
+    X, y, _ = cv_wiring
+    _patch_scorer(monkeypatch, SCORES)
+    seen = []
+    original = g._filter_variables_with_woe   # _keep_all from cv_wiring
+
+    def selection(*args, **kwargs):
+        seen.append(kwargs["min_iv"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(g, "_filter_variables_with_woe", selection)
+    _fit_cv(X, y, min_iv=0.25)
+
+    # 5 inner folds x 4 ratios + 1 refit, all with the given min_iv.
+    assert len(seen) == 5 * 4 + 1
+    assert set(seen) == {0.25}
+
+
+def test_min_iv_controls_main_effects_end_to_end(numeric_data):
+    """Real WoE: a larger min_iv keeps a subset of the nodes; -inf keeps
+    every nonzero-norm variable."""
+    X, y = numeric_data
+    nodes = {}
+    for value in (-np.inf, 0.02, 0.2, 10.0):
+        model = graphical_woe_transformer(X, y, pruning_ratio=1.0, min_iv=value,
+                                          random_state=0)
+        nodes[value] = model["nodes"]
+        assert model["edges"] == {}
+
+    assert set(nodes[0.2]) <= set(nodes[0.02]) <= set(nodes[-np.inf])
+    structure = g._fit_structure(
+        X, np.asarray(y), np.ones(len(X)), discretizer="bic", cross_fitting=True,
+        n_splits=5, shuffle=True, structure_method=g.STRUCTURE_METHOD,
+        gamma=g.GAMMA, ebic_threshold=g.EBIC_THRESHOLD, numeric=True, random_state=0,
+    )
+    assert nodes[-np.inf] == structure["nodes"]
+    # Nothing passes a huge threshold: the fallback keeps all original columns.
+    assert nodes[10.0] == list(X.columns)
+
+
+def test_min_iv_default_matches_previous_behaviour(numeric_data):
+    X, y = numeric_data
+    a = graphical_woe_transformer(X, y, random_state=0)
+    b = graphical_woe_transformer(X, y, min_iv=g.MIN_IV, random_state=0)
+    assert a["nodes"] == b["nodes"]
+    assert a["edges"] == b["edges"]
+
+
+# ============================================================
+# pruning_ratio=1.0 skips the graph estimation
+# ============================================================
+
+def test_ratio_one_skips_graphical_lasso(monkeypatch, graph_wiring):
+    X, y, _, calls = graph_wiring
+    monkeypatch.setattr(g, "_filter_variables_with_woe", _keep_all)
+
+    graphical_woe_transformer(X, y, pruning_ratio=1.0)
+    GraphicalWoETransformer(pruning_ratio=1.0).fit(X, y)
+    assert len(calls) == 0
+
+    graphical_woe_transformer(X, y, pruning_ratio=0.99)
+    assert len(calls) == 1
+
+
+def test_fit_structure_without_graph(monkeypatch, graph_wiring):
+    X, y, _, calls = graph_wiring
+    structure = g._fit_structure(
+        X, y, np.ones(len(X)), discretizer="bic", cross_fitting=True, n_splits=5,
+        shuffle=True, structure_method=g.STRUCTURE_METHOD, gamma=0.5,
+        ebic_threshold=False, numeric=True, random_state=13, estimate_graph=False,
+    )
+    assert len(calls) == 0
+    np.testing.assert_array_equal(structure["pcor"], np.eye(len(structure["nodes"])))
+    assert list(structure["pcor"]) == structure["nodes"]
+
+
+@pytest.mark.parametrize("structure_method", ["within_class", "cosine"])
+@pytest.mark.parametrize("min_iv", [-np.inf, 0.02, 0.2])
+def test_ratio_one_result_unchanged_by_skipping(numeric_data, structure_method, min_iv):
+    """Skipping the graph gives the same nodes and edges as estimating it
+    and then removing every edge."""
+    X, y = numeric_data
+    kwargs = dict(discretizer="bic", cross_fitting=True, n_splits=5, shuffle=True,
+                  structure_method=structure_method, gamma=g.GAMMA,
+                  ebic_threshold=g.EBIC_THRESHOLD, numeric=True, random_state=0)
+    skipped = graphical_woe_transformer(X, y, pruning_ratio=1.0, min_iv=min_iv,
+                                        **kwargs)
+    estimated = g._build_transformer(
+        g._fit_structure(X, np.asarray(y), np.ones(len(X)), estimate_graph=True,
+                         **kwargs),
+        1.0,
+        min_iv=min_iv,
+    )
+    assert skipped["nodes"] == estimated["nodes"]
+    assert skipped["edges"] == estimated["edges"] == {}
+    pd.testing.assert_frame_equal(
+        transform_dataset(skipped, X), transform_dataset(estimated, X)
+    )
+
+
+def test_cv_refit_estimates_graph_when_ratio_below_one(monkeypatch, cv_wiring):
+    X, y, calls = cv_wiring
+    scores = dict(SCORES)
+    scores[1.0] = [b - 0.05 for b in BASE]      # 1.0 clearly worse
+    _patch_scorer(monkeypatch, scores)
+
+    est = _fit_cv(X, y, pruning_ratios=RATIOS_WITH_ONE)
+
+    assert est.best_pruning_ratio_ < 1.0
+    assert len(calls) == 6                      # 5 inner folds + 1 refit
