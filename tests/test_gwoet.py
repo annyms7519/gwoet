@@ -1534,7 +1534,7 @@ def test_cv_forwards_min_iv_to_every_candidate_and_refit(monkeypatch, cv_wiring)
 
 def test_min_iv_controls_main_effects_end_to_end(numeric_data):
     """Real WoE: a larger min_iv keeps a subset of the nodes; -inf keeps
-    every nonzero-norm variable."""
+    every original column."""
     X, y = numeric_data
     nodes = {}
     for value in (-np.inf, 0.02, 0.2, 10.0):
@@ -1544,12 +1544,7 @@ def test_min_iv_controls_main_effects_end_to_end(numeric_data):
         assert model["edges"] == {}
 
     assert set(nodes[0.2]) <= set(nodes[0.02]) <= set(nodes[-np.inf])
-    structure = g._fit_structure(
-        X, np.asarray(y), np.ones(len(X)), discretizer="bic", cross_fitting=True,
-        n_splits=5, shuffle=True, structure_method=g.STRUCTURE_METHOD,
-        gamma=g.GAMMA, ebic_threshold=g.EBIC_THRESHOLD, numeric=True, random_state=0,
-    )
-    assert nodes[-np.inf] == structure["nodes"]
+    assert nodes[-np.inf] == list(X.columns)
     # Nothing passes a huge threshold: the fallback keeps all original columns.
     assert nodes[10.0] == list(X.columns)
 
@@ -1624,3 +1619,95 @@ def test_cv_refit_estimates_graph_when_ratio_below_one(monkeypatch, cv_wiring):
 
     assert est.best_pruning_ratio_ < 1.0
     assert len(calls) == 6                      # 5 inner folds + 1 refit
+
+
+# ============================================================
+# min_iv=-inf: no variable screening (pruning_ratio=1.0 equals plain X)
+# ============================================================
+
+@pytest.fixture
+def data_with_uninformative_column(numeric_data):
+    X, y = numeric_data
+    X = X.copy()
+    X["noise"] = np.random.RandomState(7).normal(size=len(X))   # likely zero-norm WoE
+    X["const"] = 1.0                                             # zero-norm WoE
+    return X, y
+
+
+def test_min_iv_neg_inf_keeps_all_columns(data_with_uninformative_column):
+    X, y = data_with_uninformative_column
+    tfm = GraphicalWoETransformer(pruning_ratio=1.0, min_iv=-np.inf, random_state=0)
+    out = tfm.fit_transform(X, y)
+
+    assert tfm.get_transformer()["nodes"] == list(X.columns)
+    assert tfm.get_transformer()["edges"] == {}
+    pd.testing.assert_frame_equal(out, X)
+
+
+def test_min_iv_neg_inf_skips_iv_computation(monkeypatch, graph_wiring):
+    X, y, expected, _ = graph_wiring
+
+    def fail(*args, **kwargs):
+        raise AssertionError("IV filter must not run when min_iv=-inf")
+
+    monkeypatch.setattr(g, "_filter_variables_with_woe", fail)
+
+    model = graphical_woe_transformer(X, y, pruning_ratio=0.0, min_iv=-np.inf)
+    assert model["nodes"] == list(X.columns)
+    assert len(model["edges"]) == 45                  # every EBIC edge kept
+    np.testing.assert_array_equal(model["pcor"], expected)
+
+    model = graphical_woe_transformer(X, y, pruning_ratio=1.0, min_iv=-np.inf)
+    assert model["nodes"] == list(X.columns)
+    assert model["edges"] == {}
+
+
+def test_ratio_one_neg_inf_equals_plain_l1(data_with_uninformative_column):
+    """GWoET(pruning_ratio=1.0, min_iv=-inf) + L1 gives exactly the plain L1 AUCs."""
+    from sklearn.compose import ColumnTransformer, make_column_selector
+    from sklearn.impute import SimpleImputer
+    from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+    X, y = data_with_uninformative_column
+    X = X.copy()
+    X["cat"] = pd.Categorical(np.where(X["x0"] > 0, "a", "b"))
+
+    def downstream():
+        prep = ColumnTransformer([
+            ("num", Pipeline([("imp", SimpleImputer(strategy="median")),
+                              ("sc", StandardScaler())]),
+             make_column_selector(dtype_exclude=["object", "category"])),
+            ("cat", Pipeline([("imp", SimpleImputer(strategy="most_frequent")),
+                              ("oh", OneHotEncoder(handle_unknown="ignore",
+                                                   sparse_output=False))]),
+             make_column_selector(dtype_include=["object", "category"])),
+        ])
+        return Pipeline([("prep", prep), ("clf", _logit())])
+
+    cv = StratifiedKFold(5, shuffle=True, random_state=42)
+    plain = cross_val_score(downstream(), X, y, cv=cv, scoring="roc_auc")
+    gw = cross_val_score(
+        Pipeline([("gwoet", GraphicalWoETransformer(pruning_ratio=1.0,
+                                                    min_iv=-np.inf,
+                                                    random_state=0)),
+                  ("down", downstream())]),
+        X, y, cv=cv, scoring="roc_auc",
+    )
+    np.testing.assert_array_equal(gw, plain)
+
+
+def test_default_min_iv_still_screens_at_ratio_one(data_with_uninformative_column):
+    X, y = data_with_uninformative_column
+    nodes = graphical_woe_transformer(X, y, pruning_ratio=1.0,
+                                      random_state=0)["nodes"]
+    assert "const" not in nodes
+    assert len(nodes) < X.shape[1]
+
+
+def test_cv_with_neg_inf_keeps_all_columns(data_with_uninformative_column):
+    X, y = data_with_uninformative_column
+    est = GraphicalWoETransformerCV(
+        estimator=_logit(), pruning_ratios=(0.0, 1.0), cv=3,
+        min_iv=-np.inf, random_state=0,
+    ).fit(X, y)
+    assert est.get_transformer()["nodes"] == list(X.columns)

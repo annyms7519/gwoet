@@ -272,8 +272,10 @@ def graphical_woe_transformer(
         Graphical Lasso is then skipped and pcor is the identity matrix.
       min_iv:
         Minimum information value (IV). Variables and interaction terms
-        with IV <= min_iv are removed. -inf keeps every variable that
-        has a nonzero WoE vector (zero-norm variables are always removed).
+        with IV <= min_iv are removed. -inf disables variable screening:
+        every original column is kept as a main effect (zero-norm WoE
+        variables included) and every candidate edge is kept. With
+        pruning_ratio=1.0 and min_iv=-inf the output equals X.
       numeric:
         Whether to keep numerical variables as numerical variables.
         If False, numerical variables are discretized.
@@ -629,6 +631,20 @@ def _build_transformer(
         weight,
         candidate_pcor,
     )
+
+    if min_iv == -np.inf:
+        # No variable screening: keep every original column as a main
+        # effect (zero-norm WoE variables included) and every candidate
+        # edge. The IV computation is skipped.
+        if verbose:
+            print(f"IV pruning disabled: nodes={X.shape[1]}, edges={len(edges)}")
+        return {
+            'disc': disc,
+            'pcor': pcor,
+            'numeric': numeric,
+            'nodes': list(X.columns),
+            'edges': edges,
+        }
 
     selected_vars = _filter_variables_with_woe(
         X_d,
@@ -2027,7 +2043,9 @@ class GraphicalWoETransformer(BaseEstimator, TransformerMixin):
         removes every edge and skips the Graphical Lasso (faster).
       min_iv:
         Minimum information value; variables and interaction terms with
-        IV <= min_iv are removed. -inf disables IV pruning.
+        IV <= min_iv are removed. -inf disables variable screening: all
+        original columns are main effects and all candidate edges are kept
+        (with pruning_ratio=1.0, transform() then returns X unchanged).
       numeric:
         If True, numerical variables are output as numerical values;
         if False, they are output as discretized categories.
