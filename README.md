@@ -150,11 +150,13 @@ The current GWoET implementation uses the following sequence:
 8. Optionally remove a fraction of the weakest remaining edges using
    `pruning_ratio`.
 9. Construct interaction variables from the retained edges.
-10. Apply IV-based feature pruning.
+10. Apply IV-based feature pruning with threshold `min_iv` (skipped when
+    `min_iv=-np.inf`).
 
 Steps 1-7 do not depend on `pruning_ratio`. `GraphicalWoETransformerCV`
 therefore estimates the graph once per fold and reuses it for every candidate
-pruning ratio.
+pruning ratio. With `pruning_ratio=1.0` every edge is removed, so steps 3-8
+are skipped and the graph is not estimated.
 
 ### Main GWoET parameters
 
@@ -206,8 +208,10 @@ tfm = GraphicalWoETransformer(pruning_ratio=0.2)
 ```
 
 For example, `pruning_ratio=0.2` removes approximately the weakest 20% of the
-remaining edges. The valid range is `[0, 1)`. The default value `0.0` performs
-no percentage pruning.
+remaining edges (`floor(0.2 * m)` of the `m` nonzero edges). The valid range
+is `[0, 1]`. The default value `0.0` performs no percentage pruning, and
+`1.0` removes every edge, so no interaction terms are generated; the graph is
+then not estimated, which saves computation.
 
 `pruning_ratio` can be used independently of `ebic_threshold`:
 
@@ -223,6 +227,33 @@ tfm = GraphicalWoETransformer(
     ebic_threshold=True,
     pruning_ratio=0.2,
 )
+```
+
+#### `min_iv`
+
+`min_iv` is the minimum Information Value (IV) used for feature pruning in
+step 10 (default `0.02`). Main effects and interaction terms are kept only if
+their IV is greater than `min_iv`. Variables whose WoE values are all zero are
+always removed before the graph is estimated.
+
+```python
+tfm = GraphicalWoETransformer(min_iv=0.0)
+```
+
+With `min_iv=-np.inf`, no variable screening is performed: every original
+column is kept as a main effect (including variables whose WoE values are all
+zero), every retained edge is kept, and the IV computation is skipped.
+
+In particular, with `pruning_ratio=1.0` and `min_iv=-np.inf`, `transform`
+returns `X` unchanged, so GWoET followed by a downstream model is identical to
+the downstream model alone (for example, plain L1 logistic regression).
+
+```python
+import numpy as np
+
+tfm = GraphicalWoETransformer(pruning_ratio=1.0, min_iv=-np.inf)
+tfm.fit(X_train, y_train)
+tfm.transform(X_train).equals(X_train)  # True
 ```
 
 ### Selecting `pruning_ratio` by cross-validation
@@ -284,8 +315,10 @@ scores = cross_val_score(model, X, y, cv=cv, scoring="roc_auc")
 ```
 
 The candidate ratios are given by `pruning_ratios`
-(default `0.0, 0.1, ..., 0.9`); `0.0` is always included. Two selection rules
-are available:
+(default `0.0, 0.1, ..., 1.0`); `0.0` is always included. The candidate `1.0`
+means no interaction terms, so the main-effects-only model is also a
+candidate. `min_iv` is passed to every candidate and to the final refit.
+Two selection rules are available:
 
 - `selection="paired"` (default): for each candidate, the fold-wise score
   difference from `pruning_ratio=0.0` is computed on the same inner folds. The
@@ -334,6 +367,8 @@ edges    retained interaction edges
 `pcor` stores the full EBIC-estimated partial-correlation matrix before
 percentage pruning and IV pruning. Therefore, the final `nodes` and `edges`
 may represent a smaller structure than the nonzero entries in `pcor`.
+With `pruning_ratio=1.0` the graph is not estimated and `pcor` is the
+identity matrix over the graph variables (those with nonzero WoE values).
 
 ### Graph visualization
 
@@ -436,7 +471,8 @@ test_coefficients.py  Logistic-regression coefficient utilities
 
 For experiments used in papers, record the exact package version or Git commit
 used to generate the results. Stable experimental snapshots can be identified
-with Git tags or releases.
+with Git tags or releases. During development the version string may not
+change with every commit, so the Git commit is the more reliable record.
 
 Because GWoET can use cross-fitting and downstream procedures may involve
 randomness, set `random_state` explicitly when reproducibility is required.

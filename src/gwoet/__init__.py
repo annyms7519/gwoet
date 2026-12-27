@@ -45,7 +45,7 @@ from .coefficients import (
     plot_logistic_feature_coefficients,
 )
 
-__version__ = "0.9.0"
+__version__ = "0.9.0.7"
 __author__ = "annyms7519"
 __email__ = "annyms7519@gmail.com"
 
